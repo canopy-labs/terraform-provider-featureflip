@@ -53,7 +53,9 @@ func (r *projectFlagPolicyResource) Metadata(_ context.Context, req resource.Met
 }
 
 func (r *projectFlagPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	nonEmpty := []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))}
+	// The server trims each element and drops blank ones before saving, so an
+	// untrimmed or blank element would fail apply with "inconsistent result".
+	nonEmpty := []validator.Set{setvalidator.ValueStringsAre(trimmedNonEmpty{})}
 	resp.Schema = schema.Schema{
 		Description: "The flag policy of a Featureflip project: the key convention and required metadata every new flag " +
 			"must meet. A flag that breaks the policy is refused with `flag_policy_violation` when it is created. " +
@@ -313,5 +315,27 @@ func (r *projectFlagPolicyResource) ValidateConfig(ctx context.Context, req reso
 			resp.Diagnostics.AddAttributeError(path.Root(c.name), "Missing "+c.name,
 				"A key pattern needs both pattern_example (a key that passes) and pattern_help (a short description).")
 		}
+	}
+}
+
+// trimmedNonEmpty refuses empty strings and strings with leading or trailing
+// whitespace (Unicode, matching .NET's string.Trim), which the server would
+// silently rewrite.
+type trimmedNonEmpty struct{}
+
+func (trimmedNonEmpty) Description(context.Context) string {
+	return "must be non-empty with no leading or trailing whitespace"
+}
+
+func (v trimmedNonEmpty) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (trimmedNonEmpty) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	val := req.ConfigValue.ValueString()
+	if val == "" || strings.TrimSpace(val) != val {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid value",
+			fmt.Sprintf("%q must be non-empty with no leading or trailing whitespace: the API trims it, so it would read back changed.", val))
 	}
 }

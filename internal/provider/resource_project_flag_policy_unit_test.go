@@ -7,7 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
@@ -204,5 +208,25 @@ func TestFlagPolicyValidateConfigPatternCompanions(t *testing.T) {
 				t.Errorf("errors = %d, want %d: %v", got, tc.wantErrs, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// The server trims prefixes/allowed_tags elements and drops blank ones, so an
+// untrimmed or blank element would save and then fail apply as an
+// inconsistent result. The schema must refuse it up front.
+func TestFlagPolicySetElementsMustBeTrimmed(t *testing.T) {
+	s := resourceSchema(t, &projectFlagPolicyResource{})
+	for _, attrName := range []string{"prefixes", "allowed_tags"} {
+		vals := s.Attributes[attrName].(schema.SetAttribute).Validators
+		for val, wantErr := range map[string]bool{"web-": false, "beta": false, "beta ": true, " web-": true, "\tx": true, "": true, " ": true} {
+			set := types.SetValueMust(types.StringType, []attr.Value{types.StringValue(val)})
+			resp := validator.SetResponse{}
+			for _, v := range vals {
+				v.ValidateSet(context.Background(), validator.SetRequest{Path: path.Root(attrName), ConfigValue: set}, &resp)
+			}
+			if resp.Diagnostics.HasError() != wantErr {
+				t.Errorf("%s %q: error = %v, want %v", attrName, val, resp.Diagnostics.HasError(), wantErr)
+			}
+		}
 	}
 }

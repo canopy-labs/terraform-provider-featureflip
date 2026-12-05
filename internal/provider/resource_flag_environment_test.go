@@ -159,6 +159,67 @@ resource "featureflip_flag_environment" "prod" {
 				Check: resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.bucket_by", "account_id"),
 			},
 			{
+				Config: testAccFlagEnvBase(proj) + `
+resource "featureflip_flag_environment" "prod" {
+  project           = featureflip_project.test.key
+  flag              = featureflip_feature_flag.test.key
+  environment       = featureflip_environment.prod.key
+  enabled           = false
+  default_variation = "false"
+  rules = [
+    {
+      description        = "germany 50% rollout"
+      variation          = "true"
+      rollout_percentage = 50
+      bucket_by          = "account_id"
+      condition_groups = [
+        { operator = "And", conditions = [{ attribute = "country", operator = "Equals", values = ["DE"] }] },
+      ]
+    },
+    {
+      description        = "france 20% rollout"
+      variation          = "true"
+      rollout_percentage = 20
+      condition_groups = [
+        { operator = "And", conditions = [{ attribute = "country", operator = "Equals", values = ["FR"] }] },
+      ]
+    },
+  ]
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.bucket_by", "account_id"),
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.1.bucket_by", "user_id"),
+				),
+			},
+			{
+				// Regression: rules map to server rules by position, so removing the
+				// account_id rule slides the FR rule into its slot. Its omitted
+				// bucket_by must come out user_id, not inherit account_id.
+				Config: testAccFlagEnvBase(proj) + `
+resource "featureflip_flag_environment" "prod" {
+  project           = featureflip_project.test.key
+  flag              = featureflip_feature_flag.test.key
+  environment       = featureflip_environment.prod.key
+  enabled           = false
+  default_variation = "false"
+  rules = [
+    {
+      description        = "france 20% rollout"
+      variation          = "true"
+      rollout_percentage = 20
+      condition_groups = [
+        { operator = "And", conditions = [{ attribute = "country", operator = "Equals", values = ["FR"] }] },
+      ]
+    },
+  ]
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.#", "1"),
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.description", "france 20% rollout"),
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.bucket_by", "user_id"),
+				),
+			},
+			{
 				ResourceName:            "featureflip_flag_environment.prod",
 				ImportState:             true,
 				ImportStateId:           proj + "/rollout-test/acctest",
