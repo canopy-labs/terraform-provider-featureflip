@@ -48,6 +48,10 @@ type TargetingRule struct {
 	RolloutPercentage *int64           `json:"rolloutPercentage"`
 	UserSegmentID     *string          `json:"userSegmentId"`
 	ConditionGroups   []ConditionGroup `json:"conditionGroups"`
+	// BucketBy is the context attribute a percentage rollout hashes on. The
+	// server canonicalises it ("userId" is stored as "user_id") and reports
+	// "user_id" for any rule that never hashes.
+	BucketBy string `json:"bucketBy"`
 }
 
 type TargetingConfig struct {
@@ -61,6 +65,9 @@ type RuleInput struct {
 	RolloutPercentage *int64           `json:"rolloutPercentage"`
 	UserSegmentID     *string          `json:"userSegmentId"`
 	ConditionGroups   []ConditionGroup `json:"conditionGroups"`
+	// BucketBy: null keeps the rule's current attribute on update and means
+	// "user_id" on create.
+	BucketBy *string `json:"bucketBy"`
 }
 
 func (c *Client) flagEnvPath(project, flag, env string, extra ...string) string {

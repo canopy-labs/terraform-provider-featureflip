@@ -237,7 +237,7 @@ func (r *rolloutRampResource) ValidateConfig(ctx context.Context, req resource.V
 	}
 	if ruleSet && (!cfg.Variation.IsNull() || !cfg.BucketBy.IsNull()) {
 		resp.Diagnostics.AddAttributeError(path.Root("variation"), "variation and bucket_by apply only to default-rule ramps",
-			"A targeting-rule ramp keeps the rule's own variation and bucketing.")
+			"A targeting-rule ramp keeps the rule's own variation and bucketing; set bucket_by on the rule in featureflip_flag_environment instead.")
 	}
 	if cfg.Steps.IsUnknown() || cfg.Steps.IsNull() {
 		return

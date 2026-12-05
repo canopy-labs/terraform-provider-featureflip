@@ -84,6 +84,7 @@ Required:
 
 Optional:
 
+- `bucket_by` (String) Context attribute a percentage rollout hashes on. Defaults to `user_id` (the server's name for the user id; `userId` is an alias the server stores as `user_id`, so write `user_id`). A context without this attribute skips the rule, even at 100%. Only meaningful with `rollout_percentage`: a rule without one never hashes and always reads back `user_id`. **Changing it re-buckets the rollout: users may switch variations.** Removing it from the config keeps the rule's current value rather than resetting it; set `user_id` to reset.
 - `condition_groups` (Attributes List) (see [below for nested schema](#nestedatt--rules--condition_groups))
 - `description` (String)
 - `rollout_percentage` (Number)

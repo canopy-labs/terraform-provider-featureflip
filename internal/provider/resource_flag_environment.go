@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -58,6 +59,7 @@ type ruleModel struct {
 	RolloutPercentage types.Int64  `tfsdk:"rollout_percentage"`
 	Segment           types.String `tfsdk:"segment"`
 	ConditionGroups   types.List   `tfsdk:"condition_groups"`
+	BucketBy          types.String `tfsdk:"bucket_by"`
 }
 
 type conditionGroupModel struct {
@@ -80,6 +82,7 @@ func ruleAttrTypes() map[string]attr.Type {
 		"rollout_percentage": types.Int64Type,
 		"segment":            types.StringType,
 		"condition_groups":   types.ListType{ElemType: types.ObjectType{AttrTypes: conditionGroupAttrTypes()}},
+		"bucket_by":          types.StringType,
 	}
 }
 
@@ -152,6 +155,16 @@ func (r *flagEnvironmentResource) Schema(_ context.Context, _ resource.SchemaReq
 							Validators: []validator.Int64{int64validator.Between(0, 100)},
 						},
 						"segment": schema.StringAttribute{Optional: true, Description: "Segment KEY this rule targets."},
+						"bucket_by": schema.StringAttribute{
+							Optional: true,
+							Computed: true,
+							Description: "Context attribute a percentage rollout hashes on. Defaults to `user_id` (the server's name for the user id; " +
+								"`userId` is an alias the server stores as `user_id`, so write `user_id`). A context without this attribute skips the rule, " +
+								"even at 100%. Only meaningful with `rollout_percentage`: a rule without one never hashes and always reads back `user_id`. " +
+								"**Changing it re-buckets the rollout: users may switch variations.** Removing it from the config keeps the rule's current " +
+								"value rather than resetting it; set `user_id` to reset.",
+							Validators: []validator.String{bucketByValidator{}},
+						},
 						"condition_groups": schema.ListNestedAttribute{
 							Optional: true,
 							NestedObject: schema.NestedAttributeObject{
@@ -340,9 +353,23 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 			}
 		}
 
-		// Fill computed rule IDs back into the plan, preserving plan order/values.
+		// Fill computed rule IDs and bucket_by back into the plan, preserving
+		// plan order/values. bucket_by is unknown when the config omits it, so
+		// resolve it from the server's copy of the final rule.
+		after, err := r.client.GetTargeting(ctx, project, flag, env)
+		if err != nil {
+			diags.AddError(fmt.Sprintf("Re-reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
+			return
+		}
+		bucketByID := make(map[string]string, len(after.Rules))
+		for _, sr := range after.Rules {
+			bucketByID[sr.ID] = sr.BucketBy
+		}
 		for i := range rm {
 			rm[i].ID = types.StringValue(finalIDs[i])
+			if rm[i].BucketBy.IsUnknown() || rm[i].BucketBy.IsNull() {
+				rm[i].BucketBy = types.StringValue(bucketByID[finalIDs[i]])
+			}
 		}
 		rules, d := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: ruleAttrTypes()}, rm)
 		diags.Append(d...)
@@ -391,6 +418,11 @@ func ruleUnchanged(server client.TargetingRule, in client.RuleInput) bool {
 		(in.UserSegmentID != nil && *server.UserSegmentID != *in.UserSegmentID) {
 		return false
 	}
+	// A nil in.BucketBy leaves the attribute alone server-side, so it never
+	// makes a rule changed.
+	if in.BucketBy != nil && *in.BucketBy != server.BucketBy {
+		return false
+	}
 	if len(server.ConditionGroups) != len(in.ConditionGroups) {
 		return false
 	}
@@ -422,6 +454,9 @@ func (r *flagEnvironmentResource) ruleInput(ctx context.Context, project, flag s
 	in.VariationID = varID
 	if !m.RolloutPercentage.IsNull() {
 		in.RolloutPercentage = m.RolloutPercentage.ValueInt64Pointer()
+	}
+	if !m.BucketBy.IsNull() && !m.BucketBy.IsUnknown() {
+		in.BucketBy = m.BucketBy.ValueStringPointer()
 	}
 	if !m.Segment.IsNull() {
 		key := m.Segment.ValueString()
@@ -580,6 +615,7 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 				ID:          types.StringValue(rule.ID),
 				Description: types.StringPointerValue(rule.Description),
 				Variation:   types.StringValue(varKeyByID[rule.VariationID]),
+				BucketBy:    types.StringValue(rule.BucketBy),
 			}
 			// The backend normalizes an absent description to "" — don't
 			// manufacture drift for rules configured without one (same guard
@@ -687,4 +723,30 @@ func (r *flagEnvironmentResource) ImportState(ctx context.Context, req resource.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("flag"), parts[1])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("environment"), parts[2])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), flagEnvID(parts[0], parts[1], parts[2]))...)
+}
+
+// bucketByValidator rejects spellings the server would rewrite, which would
+// otherwise fail apply with "inconsistent result": surrounding whitespace is
+// trimmed and the alias "userId" is stored as "user_id".
+type bucketByValidator struct{}
+
+func (bucketByValidator) Description(context.Context) string {
+	return "a non-empty attribute name of at most 255 characters, without surrounding whitespace, and not the alias `userId` (use `user_id`)"
+}
+
+func (v bucketByValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (bucketByValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	val := req.ConfigValue.ValueString()
+	switch {
+	case strings.TrimSpace(val) != val || val == "" || len(val) > 255:
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid bucket_by",
+			"bucket_by must be a non-empty attribute name of at most 255 characters with no leading or trailing whitespace.")
+	case val == "userId":
+		resp.Diagnostics.AddAttributeError(req.Path, "Use user_id instead of userId",
+			"The API stores the alias userId as user_id, so it would read back changed. Write bucket_by = \"user_id\".")
+	}
 }
