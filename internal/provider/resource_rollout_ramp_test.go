@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -287,6 +288,63 @@ func TestAccRolloutRamp_destroyMovingTheRuleConflicts(t *testing.T) {
 					resource.TestCheckResourceAttr("featureflip_flag_environment.test", "rules.1.description", "staff only"),
 					resource.TestCheckResourceAttr("featureflip_flag_environment.test", "rules.0.rollout_percentage", "0"),
 				),
+			},
+		},
+	})
+}
+
+// testAccRampAbortConfig is a flag_environment whose first rule's rollout the
+// configuration sets to 10 (no ignore_changes) and, with ramp, a running ramp
+// on that rule that starts at 20 and aborts back to 10.
+func testAccRampAbortConfig(proj string, ramp bool, other string) string {
+	config := testAccRampDestroyConfig(proj, "10", false, other)
+	lifecycle := `
+  lifecycle {
+    ignore_changes = [rules[0].rollout_percentage]
+  }
+`
+	if !strings.Contains(config, lifecycle) {
+		panic("testAccRampDestroyConfig changed shape")
+	}
+	config = strings.Replace(config, lifecycle, "", 1)
+	if ramp {
+		config += `
+resource "featureflip_rollout_ramp" "rule" {
+  project       = featureflip_project.test.key
+  flag          = featureflip_feature_flag.test.key
+  environment   = featureflip_environment.env.key
+  rule_id       = featureflip_flag_environment.test.rules[0].id
+  abort_percent = 10
+
+  steps = [
+    { percent = 20, hold_minutes = 60 },
+    { percent = 100, hold_minutes = 0 },
+  ]
+}
+`
+	}
+	return config
+}
+
+// The ramp holds the rule at 20 while the configuration says 10. Destroying it
+// aborts the rule to 10, exactly what the flag_environment's update is about
+// to write, so that change is no conflict: the update retries and applies.
+// (rules is compared as a whole: had this update also edited another rule,
+// the re-read would match neither state nor plan, and it would be refused.)
+func TestAccRolloutRamp_destroyLandingOnTheConfiguredRollout(t *testing.T) {
+	proj := acctest.RandomWithPrefix("tf-acc-proj")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccRampAbortConfig(proj, true, "staff"),
+				// The ramp moved the rule to 20, which the next plan would undo.
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: testAccRampAbortConfig(proj, false, "staff"),
+				Check:  resource.TestCheckResourceAttr("featureflip_flag_environment.test", "rules.0.rollout_percentage", "10"),
 			},
 		},
 	})

@@ -96,19 +96,25 @@ set, its targeting rules), `featureflip_environment`, `featureflip_segment`, `fe
 and `featureflip_flag_trigger`. Updates to `featureflip_project` and `featureflip_sdk_key`, creates
 and deletes are not checked.
 
-Only a change to something Terraform keeps in state fails the apply, and the error lists what
-changed. When the API refuses an update, the provider reads the object again and compares every
-attribute with the state the plan was made from, including ones the configuration leaves out but
-the plan carries over. If none of them changed, the change was to something else (a webhook
-delivery failing, a flag trigger firing, a webhook's signing secrets changing) and the update is
-sent once more against the new version. A refused update leaves the state as it was.
+Only a change the update would overwrite fails the apply, and the error lists the attributes
+that changed. When the API refuses an update, the provider reads the object again and compares
+every attribute, including ones the configuration leaves out but the plan carries over, with the
+state the plan was made from and with the plan. An attribute is a conflict only when its new value
+matches neither: one that already holds the planned value loses nothing when it is written again.
+With no conflict, the update is sent once more against the new version. That covers changes to
+what Terraform doesn't keep in state (a webhook delivery failing, a flag trigger firing, a
+webhook's signing secrets changing) and changes that already match the plan (an earlier attempt of
+the same update that went through although the response was lost). A refused update leaves the
+state as it was. If the retry is refused too while still nothing Terraform manages changed, the
+object kept changing on the server during the update: apply again.
 
 A running `featureflip_rollout_ramp` advancing a rule whose `rollout_percentage` a
 `featureflip_flag_environment` sets does count: the API doesn't say which rules a ramp owns, so
 the provider can't tell that edit from one made by hand. So does destroying a running ramp whose
-`abort_percent` differs from the rule's current rollout: Terraform aborts the ramp before it
-updates the `featureflip_flag_environment` in the same apply. If an apply fails on such a change,
-plan and apply again.
+`abort_percent` moves the rule to a rollout other than the planned one: Terraform aborts the ramp
+before it updates the `featureflip_flag_environment` in the same apply. `rules` is compared as a
+whole, so an abort that lands on the planned rollout only passes when the update changes nothing
+else in `rules`. If an apply fails on such a change, plan and apply again.
 
 State written by an earlier provider version has no recorded version until its next refresh, so
 an apply with `-refresh=false` straight after upgrading updates without the check.

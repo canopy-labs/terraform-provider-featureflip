@@ -199,18 +199,18 @@ func (r *flagTriggerResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	// Triggers are created enabled; enabled = false needs a second write.
-	var etag string
+	// Triggers are created enabled; enabled = false needs a second write. Its
+	// response ETag is not kept: it can differ from a GET's (see etag.go), and
+	// the next refresh reads one.
 	updated, err := r.client.UpdateFlagTrigger(ctx, project, flag, env, created.Trigger.ID, client.UpdateFlagTriggerRequest{
 		Name:        created.Trigger.Name,
 		Description: created.Trigger.Description,
 		Enabled:     wantEnabled,
-	}, client.CaptureETag(&etag))
+	})
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Disabling featureflip_flag_trigger %q after creating it failed", plan.Name.ValueString()), err.Error())
 		return
 	}
-	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	r.applyTrigger(&plan, updated)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
@@ -251,15 +251,13 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 	plan.URL, plan.Endpoint, plan.Secret, plan.SecretLastFour = state.URL, state.Endpoint, state.Secret, state.SecretLastFour
 	// A keepers-only change skips the PUT, which would write an audit row for nothing.
 	if !plan.Name.Equal(state.Name) || !plan.Description.Equal(state.Description) || !plan.Enabled.Equal(state.Enabled) {
-		// The PUT answers with the trigger and its new ETag; no re-read needed.
-		var etag string
 		var updated *client.FlagTrigger
 		put := func(ifMatch string) (err error) {
 			updated, err = r.client.UpdateFlagTrigger(ctx, project, flag, env, id, client.UpdateFlagTriggerRequest{
 				Name:        plan.Name.ValueString(),
 				Description: plan.Description.ValueStringPointer(),
 				Enabled:     plan.Enabled.ValueBool(),
-			}, client.IfMatch(ifMatch), client.CaptureETag(&etag))
+			}, client.IfMatch(ifMatch))
 			return err
 		}
 		reread := func() (any, string, error) {
@@ -281,8 +279,20 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 				"featureflip_flag_trigger", plan.Name.ValueString(), err)
 			return
 		}
-		storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 		r.applyTrigger(&plan, updated)
+		if !rotate {
+			// The PUT's own ETag is computed from the server's in-memory result,
+			// whose updatedAt is finer than the database keeps, so a GET's
+			// differs from it (see etag.go). Keep a GET's. If that read fails,
+			// the PUT's response stands and no ETag is kept.
+			var etag string
+			if t, err := r.client.GetFlagTrigger(ctx, project, flag, env, id, client.CaptureETag(&etag)); err == nil {
+				r.applyTrigger(&plan, t)
+			} else {
+				etag = ""
+			}
+			storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
+		}
 	}
 	if !rotate {
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)

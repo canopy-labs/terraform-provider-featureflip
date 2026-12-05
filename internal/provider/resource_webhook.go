@@ -264,7 +264,7 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	m, etag, err := r.read(ctx, state, &resp.Diagnostics)
+	m, etag, err := r.read(ctx, state, true, &resp.Diagnostics)
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -277,8 +277,10 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
-// read is the webhook as Read maps it from state, and its ETag.
-func (r *webhookResource) read(ctx context.Context, state webhookModel, diags *diag.Diagnostics) (webhookModel, string, error) {
+// read is the webhook as Read maps it from state, and its ETag. fillSecretID
+// is Read's adoption of an imported webhook's secret_id; the re-check after a
+// 412 leaves it out, as Update does, so it never reads as a change.
+func (r *webhookResource) read(ctx context.Context, state webhookModel, fillSecretID bool, diags *diag.Diagnostics) (webhookModel, string, error) {
 	var etag string
 	w, err := r.client.GetWebhook(ctx, state.ID.ValueString(), client.CaptureETag(&etag))
 	if err != nil {
@@ -289,7 +291,7 @@ func (r *webhookResource) read(ctx context.Context, state webhookModel, diags *d
 	// An imported webhook has no secret_id yet. Fill it only when there is a
 	// single secret to choose from; with several, which one was the creation
 	// secret is not knowable from the API.
-	if state.SecretID.IsNull() && len(w.Secrets) == 1 {
+	if fillSecretID && state.SecretID.IsNull() && len(w.Secrets) == 1 {
 		state.SecretID = types.StringValue(w.Secrets[0].ID)
 	}
 	return state, etag, nil
@@ -309,7 +311,7 @@ func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	put := func(ifMatch string) error { return r.client.UpdateWebhook(ctx, id, body, client.IfMatch(ifMatch)) }
-	reread := func() (any, string, error) { return r.read(ctx, state, &resp.Diagnostics) }
+	reread := func() (any, string, error) { return r.read(ctx, state, false, &resp.Diagnostics) }
 	ok, err := writeIfUnchanged(ctx, req, resp, "featureflip_webhook", plan.Name.ValueString(), storedETag(ctx, req.Private, privateETag), put, reread)
 	if !ok {
 		return
