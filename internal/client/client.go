@@ -11,15 +11,21 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 const apiPrefix = "/api/v1"
+
+// preconditionFailed is the error code of a 412: the If-Match ETag is no
+// longer the resource's current one.
+const preconditionFailed = "precondition_failed"
 
 // changeReasonRequired is the error code a write gets (422) when it reaches an
 // environment that requires a change reason and none was sent.
@@ -104,6 +110,13 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound
 }
 
+// IsPreconditionFailed reports whether err is the API's 412: the resource no
+// longer has the ETag a request sent in If-Match, so it changed since that read.
+func IsPreconditionFailed(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && (ae.StatusCode == http.StatusPreconditionFailed || ae.Code == preconditionFailed)
+}
+
 // HasCode reports whether err is an APIError whose error code, message, or
 // any field-validation message contains the given upstream guard code
 // (e.g. "LAST_ENVIRONMENT"). Guard codes are embedded in validation-failed
@@ -138,12 +151,18 @@ type Option func(*reqOpts)
 // header is generated once and reused across retries.
 func Idempotent() Option { return func(o *reqOpts) { o.idempotent = true } }
 
-// ifMatch sends If-Match: the write applies only while the resource still has
-// that ETag (412 precondition_failed otherwise). Empty sends no header.
-func ifMatch(etag string) Option { return func(o *reqOpts) { o.ifMatch = etag } }
+// IfMatch sends etag as If-Match. On a write, the API applies it only if the
+// resource still has that ETag and answers 412 otherwise; on a GET, it answers
+// 412 unless that is still the current ETag. An empty etag sends no header.
+//
+// Only GETs, the PUTs of resources that return an ETag and the change-freeze
+// PATCH accept the header: the API refuses it with 400 on any other write. A write carrying it is not
+// retried after a failure that may have reached the API (see do).
+func IfMatch(etag string) Option { return func(o *reqOpts) { o.ifMatch = etag } }
 
-// captureETag stores a successful response's ETag header (empty when absent) in dst.
-func captureETag(dst *string) Option { return func(o *reqOpts) { o.etag = dst } }
+// CaptureETag stores the ETag header of a successful response in *dst, or ""
+// when the response has none.
+func CaptureETag(dst *string) Option { return func(o *reqOpts) { o.etag = dst } }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, in, out any, opts ...Option) error {
 	var o reqOpts
@@ -168,6 +187,15 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if o.idempotent {
 		idemKey = uuid.NewString()
 	}
+	// A conditional write (If-Match on anything but a GET) must not be retried
+	// once an attempt may have reached the API: if that attempt was applied,
+	// the resource's ETag has moved, and the retry would fail with 412 on the
+	// provider's own write. So it is retried only after 429 and 503, which
+	// refuse a request before handling it, and after a transport error that
+	// struck before the request headers were sent. A 502 or 504, a transport
+	// error after sending, or a failure reading the response ends it at once.
+	// Every other request keeps the usual retries.
+	conditionalWrite := o.ifMatch != "" && method != http.MethodGet
 
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
@@ -195,23 +223,31 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if c.ChangeReason != "" && method != http.MethodGet {
 			req.Header.Set("X-Intent-Reason", encodeChangeReason(c.ChangeReason))
 		}
+		// sent records whether this attempt's headers went out. Until they
+		// have, the API cannot have seen the request, so even a conditional
+		// write is safe to retry.
+		var sent atomic.Bool
+		if conditionalWrite {
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+				WroteHeaders: func() { sent.Store(true) },
+			}))
+		}
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
-			if o.ifMatch != "" {
-				// The write may have landed: a retry would carry a stale If-Match.
-				return err
+			if conditionalWrite && sent.Load() {
+				return notRetried(err)
 			}
+			lastErr = err
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			lastErr = err
-			if o.ifMatch != "" {
-				return err
+			if conditionalWrite {
+				return notRetried(err)
 			}
+			lastErr = err
 			continue
 		}
 
@@ -231,7 +267,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			apiErr.Message = http.StatusText(resp.StatusCode)
 		}
 		lastErr = apiErr
-		if !retryable(resp.StatusCode) || (o.ifMatch != "" && !retryableConditional(resp.StatusCode)) {
+		if conditionalWrite && gatewayFailure(resp.StatusCode) {
+			return notRetried(apiErr)
+		}
+		if !retryable(resp.StatusCode) {
 			return apiErr
 		}
 	}
@@ -246,12 +285,20 @@ func retryable(status int) bool {
 	return false
 }
 
-// retryableConditional is the subset of retryable statuses that prove a
-// conditional (If-Match) write was not applied, so it is safe to resend:
-// 429 and 503 are refusals, whereas a 502 may follow a write that landed,
-// and a resent If-Match would then fail on the write's own new ETag.
-func retryableConditional(status int) bool {
-	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
+// gatewayFailure reports a 502 or 504: a gateway answered, and it may already
+// have passed the request on, so a write may have been applied. A write
+// carrying If-Match is never retried after one. 429 and 503 refuse a request
+// before it is handled, so those are retried as usual.
+func gatewayFailure(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusGatewayTimeout
+}
+
+// notRetried explains why a conditional write failed without a retry. It wraps
+// err, so errors.As still finds an *APIError.
+func notRetried(err error) error {
+	return fmt.Errorf("%w\n\nThis conditional write (If-Match) was not retried: the failed attempt may have reached "+
+		"Featureflip and been applied, and a retry would then be refused as a conflicting change. Run terraform plan "+
+		"to see whether it was applied.", err)
 }
 
 const maxBackoff = 60 * time.Second

@@ -60,6 +60,57 @@ writes to environments that don't require one.
 Turning either one off needs a token with the Admin or Owner role, and a change reason.
 `require_confirmation` only affects the dashboard.
 
+## Changes made in Featureflip after the plan
+
+The provider won't silently overwrite a change made in Featureflip (in the dashboard, through the
+API, or by another tool) after the refresh a plan was made from. Each refresh records the version
+(ETag) of what it read, and the update sends it back. If the object changed in between, the API
+refuses the update and the apply fails before anything is written to that object:
+
+```text
+Error: featureflip_segment "beta-users" changed in Featureflip since Terraform last read it
+```
+
+Run `terraform plan` again to see the change, then apply. This covers updates to
+`featureflip_feature_flag`, `featureflip_flag_environment` (its configuration and, when `rules` is
+set, its targeting rules), `featureflip_environment`, `featureflip_segment`, `featureflip_webhook`
+and `featureflip_flag_trigger`. Updates to `featureflip_project` and `featureflip_sdk_key`, creates
+and deletes are not checked.
+
+Only a change the update would overwrite fails the apply, and the error lists the attributes
+that changed. When the API refuses an update, the provider reads the object again and compares
+every attribute, including ones the configuration leaves out but the plan carries over, with the
+state the plan was made from and with the plan. An attribute is a conflict only when its new value
+matches neither: one that already holds the planned value loses nothing when it is written again.
+With no conflict, the update is sent once more against the new version, moving the object from
+what was read to the plan: what already holds the planned value is not written again. That covers changes to
+what Terraform doesn't keep in state (a webhook delivery failing, a flag trigger firing, a
+webhook's signing secrets changing) and changes that already match the plan (an earlier attempt of
+the same update that went through although the response was lost). One exception: a
+`featureflip_feature_flag` archived in Featureflip, as the plan has it, is a conflict on `archived`
+when the plan also changes something Featureflip refuses on an archived flag (its name, say), since
+that change had to land before the archive. A refused update leaves the state as it was, and so
+does an update whose first write fails. If the retry is refused too while still nothing Terraform
+manages changed, the object kept changing on the server during the update: apply again.
+
+A running `featureflip_rollout_ramp` advancing a rule whose `rollout_percentage` a
+`featureflip_flag_environment` sets does count: the API doesn't say which rules a ramp owns, so
+the provider can't tell that edit from one made by hand. So does destroying a running ramp whose
+`abort_percent` moves the rule to a rollout other than the planned one: Terraform aborts the ramp
+before it updates the `featureflip_flag_environment` in the same apply. `rules` is compared as a
+whole, so an abort that lands on the planned rollout only passes when the update changes nothing
+else in `rules`. If an apply fails on such a change, plan and apply again.
+
+State written by an earlier provider version has no recorded version until its next refresh, so
+an apply with `-refresh=false` straight after upgrading updates without the check.
+
+If an update is applied but reading the object back afterwards fails, the apply succeeds with a
+warning and records the planned values; the next refresh reads the actual ones.
+
+An update that carries the check is not retried after a 502 or 504 response, or after the
+connection drops once the request was sent: the first attempt may have been applied, and a retry
+would then be refused. Run `terraform plan` to see whether it was.
+
 ## Upgrading to v0.4.0
 
 v0.4.0 adds three lifecycle attributes: `owner_email` and `permanent` on `featureflip_feature_flag`,

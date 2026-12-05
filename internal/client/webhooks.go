@@ -77,16 +77,16 @@ func (c *Client) CreateWebhook(ctx context.Context, req CreateWebhookRequest) (*
 	return &out, nil
 }
 
-func (c *Client) GetWebhook(ctx context.Context, id string) (*Webhook, error) {
+func (c *Client) GetWebhook(ctx context.Context, id string, opts ...Option) (*Webhook, error) {
 	var out Webhook
-	if err := c.do(ctx, http.MethodGet, c.orgPath("webhooks", id), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.orgPath("webhooks", id), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateWebhook(ctx context.Context, id string, req UpdateWebhookRequest) error {
-	return c.do(ctx, http.MethodPut, c.orgPath("webhooks", id), nil, req, nil)
+func (c *Client) UpdateWebhook(ctx context.Context, id string, req UpdateWebhookRequest, opts ...Option) error {
+	return c.do(ctx, http.MethodPut, c.orgPath("webhooks", id), nil, req, nil, opts...)
 }
 
 func (c *Client) DeleteWebhook(ctx context.Context, id string) error {

@@ -74,13 +74,6 @@ func stateFreeze(status string) changeFreezeModel {
 	return m
 }
 
-func withETag(etag string, h func(w http.ResponseWriter)) func(w http.ResponseWriter) {
-	return func(w http.ResponseWriter) {
-		w.Header().Set("ETag", etag)
-		h(w)
-	}
-}
-
 // sequence answers each call with the next handler, repeating the last.
 func sequence(hs ...func(w http.ResponseWriter)) func(w http.ResponseWriter) {
 	i := 0
@@ -89,13 +82,6 @@ func sequence(hs ...func(w http.ResponseWriter)) func(w http.ResponseWriter) {
 		i++
 		h(w)
 	}
-}
-
-// initPrivate gives a request or response its private state, which the
-// framework would: the type lives in an internal package, so reflect builds it.
-func initPrivate(field any) {
-	v := reflect.ValueOf(field).Elem()
-	v.Set(reflect.New(v.Type().Elem()))
 }
 
 func newFreezeResource(t *testing.T, routes map[string]func(w http.ResponseWriter)) (*fakeAPI, *changeFreezeResource) {
@@ -124,7 +110,7 @@ func runFreezeRead(t *testing.T, routes map[string]func(w http.ResponseWriter), 
 	_, r := newFreezeResource(t, routes)
 	s := resourceSchema(t, r)
 	resp := resource.ReadResponse{State: testState(t, s, state)}
-	initPrivate(&resp.Private)
+	newPrivate(&resp.Private)
 	r.Read(context.Background(), resource.ReadRequest{State: testState(t, s, state)}, &resp)
 	var got changeFreezeModel
 	if !resp.Diagnostics.HasError() && !resp.State.Raw.IsNull() {
@@ -140,14 +126,9 @@ func runFreezeUpdate(t *testing.T, routes map[string]func(w http.ResponseWriter)
 	f, r := newFreezeResource(t, routes)
 	s := resourceSchema(t, r)
 	req := resource.UpdateRequest{Plan: testPlan(t, s, plan), Config: testConfig(t, s, plan), State: testState(t, s, state)}
-	initPrivate(&req.Private)
-	if etag != "" {
-		if d := req.Private.SetKey(context.Background(), freezeETagKey, encodeETag(etag)); d.HasError() {
-			t.Fatal(d)
-		}
-	}
+	seedPrivate(t, &req.Private, privateETag, etag)
 	resp := resource.UpdateResponse{State: testState(t, s, state)}
-	initPrivate(&resp.Private)
+	newPrivate(&resp.Private)
 	r.Update(context.Background(), req, &resp)
 	var got changeFreezeModel
 	if !resp.Diagnostics.HasError() {
@@ -246,9 +227,8 @@ func TestChangeFreezeReadKeepsConfiguredSpellings(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("state after refresh =\n%+v\nwant\n%+v", got, want)
 	}
-	raw, d := resp.Private.GetKey(context.Background(), freezeETagKey)
-	if d.HasError() || decodeETag(raw) != `"v7"` {
-		t.Errorf("stored ETag = %q (%v)", raw, d)
+	if storedETag(context.Background(), resp.Private, privateETag) != `"v7"` {
+		t.Errorf("stored ETag = %q", storedETag(context.Background(), resp.Private, privateETag))
 	}
 }
 
@@ -361,9 +341,8 @@ func TestChangeFreezeUpdateSendsOnlyChangesWithIfMatch(t *testing.T) {
 		got.Status.ValueString() != client.FreezeActive {
 		t.Errorf("state = %+v", got)
 	}
-	raw, _ := resp.Private.GetKey(context.Background(), freezeETagKey)
-	if decodeETag(raw) != `"v8"` {
-		t.Errorf("stored ETag = %s", raw)
+	if storedETag(context.Background(), resp.Private, privateETag) != `"v8"` {
+		t.Errorf("stored ETag = %s", storedETag(context.Background(), resp.Private, privateETag))
 	}
 }
 
@@ -605,9 +584,8 @@ func TestChangeFreezeUpdateRetriesAStaleETagWhenItsFieldsAreUntouched(t *testing
 	if !slices.Equal(f.calls, []string{route, "GET " + freezePath, route}) || f.headers[route].Get("If-Match") != `"v9"` {
 		t.Errorf("calls %v, last If-Match %q", f.calls, f.headers[route].Get("If-Match"))
 	}
-	raw, _ := resp.Private.GetKey(context.Background(), freezeETagKey)
-	if got.Name.ValueString() != "Renamed" || got.Status.ValueString() != client.FreezeActive || decodeETag(raw) != `"v10"` {
-		t.Errorf("state %+v etag %s", got, raw)
+	if got.Name.ValueString() != "Renamed" || got.Status.ValueString() != client.FreezeActive || storedETag(context.Background(), resp.Private, privateETag) != `"v10"` {
+		t.Errorf("state %+v etag %s", got, storedETag(context.Background(), resp.Private, privateETag))
 	}
 }
 
@@ -886,10 +864,10 @@ func runFreezeUpdateState(t *testing.T, plan, state changeFreezeModel) (*fakeAPI
 	f, r := newFreezeResource(t, map[string]func(w http.ResponseWriter){})
 	s := resourceSchema(t, r)
 	req := resource.UpdateRequest{Plan: testPlan(t, s, plan), Config: testConfig(t, s, plan), State: testState(t, s, state)}
-	initPrivate(&req.Private)
+	newPrivate(&req.Private)
 	// The framework starts the response from the planned state.
 	resp := resource.UpdateResponse{State: testState(t, s, plan)}
-	initPrivate(&resp.Private)
+	newPrivate(&resp.Private)
 	r.Update(context.Background(), req, &resp)
 	var got changeFreezeModel
 	if d := resp.State.Get(context.Background(), &got); d.HasError() {
@@ -933,9 +911,9 @@ func TestChangeFreezeUpdateRefusesAnUnplannedProjectMove(t *testing.T) {
 			f, r := newFreezeResource(t, map[string]func(w http.ResponseWriter){"GET /projects/other": reply})
 			s := resourceSchema(t, r)
 			req := resource.UpdateRequest{Plan: testPlan(t, s, plan), Config: testConfig(t, s, plan), State: testState(t, s, state)}
-			initPrivate(&req.Private)
+			newPrivate(&req.Private)
 			resp := resource.UpdateResponse{State: testState(t, s, plan)}
-			initPrivate(&resp.Private)
+			newPrivate(&resp.Private)
 			r.Update(context.Background(), req, &resp)
 			var got changeFreezeModel
 			if d := resp.State.Get(context.Background(), &got); d.HasError() {

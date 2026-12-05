@@ -406,7 +406,8 @@ func (r *featureFlagResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	f, err := r.client.GetFlag(ctx, state.Project.ValueString(), state.ID.ValueString())
+	var etag string
+	f, err := r.client.GetFlag(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -415,6 +416,7 @@ func (r *featureFlagResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_feature_flag %q failed", state.ID.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, flagToResourceModel(ctx, state.Project.ValueString(), f, state, &resp.Diagnostics))...)
 }
 
@@ -430,55 +432,128 @@ func (r *featureFlagResource) Update(ctx context.Context, req resource.UpdateReq
 
 	steps := planFlagUpdate(ctx, plan, state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
+		keepPriorState(req, resp)
 		return
 	}
-	for _, step := range steps {
-		var err error
-		attribute := ""
-		switch step {
-		case stepRestore:
-			err = r.client.RestoreFlag(ctx, project, key)
-		case stepPut:
-			err = r.client.UpdateFlag(ctx, project, key, client.UpdateFlagRequest{
-				Name:              plan.Name.ValueString(),
-				Description:       plan.Description.ValueStringPointer(),
-				Tags:              r.tagsFromSet(ctx, plan.Tags, &resp.Diagnostics),
-				ClientSideVisible: plan.ClientSideVisible.ValueBool(),
-			})
-		case stepClearPermanent:
-			attribute, err = "permanent", r.client.ClearFlagPermanent(ctx, project, key)
-		case stepSetPermanent:
-			attribute, err = "permanent", r.client.SetFlagPermanent(ctx, project, key)
-		case stepClearExpiry:
-			attribute, err = "expires_at", r.client.ClearFlagExpiry(ctx, project, key)
-		case stepSetExpiry:
-			attribute = "expires_at"
-			var wire string
-			if wire, err = expiryWireValue(plan.ExpiresAt); err == nil {
-				err = r.client.SetFlagExpiry(ctx, project, key, wire)
+	// The ETag from the last read must still be current when the first write
+	// lands. Only the flag PUT accepts If-Match, so it carries the check when
+	// it comes first. Otherwise (a restore first, or lifecycle-only changes,
+	// whose endpoints refuse If-Match) a conditional GET checks it before
+	// anything is written: after a restore the PUT's ETag would be our own
+	// write's, not the one the plan was made from. Either way a 412 comes
+	// before any write, so writeIfUnchanged may run the update again, with
+	// the steps reread recomputes.
+	run := func(etag string) error {
+		if etag != "" && len(steps) > 0 && steps[0] != stepPut {
+			if _, err := r.client.GetFlag(ctx, project, key, client.IfMatch(etag)); err != nil {
+				if client.IsPreconditionFailed(err) {
+					return err
+				}
+				resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_feature_flag %q before updating it failed", key), err.Error())
+				keepPriorState(req, resp)
+				return errReported
 			}
-		case stepClearOwner:
-			attribute, err = "owner_email", r.client.ClearFlagOwner(ctx, project, key)
-		case stepSetOwner:
-			attribute, err = "owner_email", r.client.SetFlagOwner(ctx, project, key, plan.OwnerEmail.ValueString())
-		case stepVariations:
-			if ok := r.reconcileVariations(ctx, project, key, plan.Variations, &resp.Diagnostics); !ok {
-				return
-			}
-		case stepArchive:
-			err = r.client.ArchiveFlag(ctx, project, key)
 		}
+		for i, step := range steps {
+			var err error
+			attribute := ""
+			switch step {
+			case stepRestore:
+				err = r.client.RestoreFlag(ctx, project, key)
+			case stepPut:
+				var ifMatch string
+				if i == 0 {
+					ifMatch = etag
+				}
+				err = r.client.UpdateFlag(ctx, project, key, client.UpdateFlagRequest{
+					Name:              plan.Name.ValueString(),
+					Description:       plan.Description.ValueStringPointer(),
+					Tags:              r.tagsFromSet(ctx, plan.Tags, &resp.Diagnostics),
+					ClientSideVisible: plan.ClientSideVisible.ValueBool(),
+				}, client.IfMatch(ifMatch))
+			case stepClearPermanent:
+				attribute, err = "permanent", r.client.ClearFlagPermanent(ctx, project, key)
+			case stepSetPermanent:
+				attribute, err = "permanent", r.client.SetFlagPermanent(ctx, project, key)
+			case stepClearExpiry:
+				attribute, err = "expires_at", r.client.ClearFlagExpiry(ctx, project, key)
+			case stepSetExpiry:
+				attribute = "expires_at"
+				var wire string
+				if wire, err = expiryWireValue(plan.ExpiresAt); err == nil {
+					err = r.client.SetFlagExpiry(ctx, project, key, wire)
+				}
+			case stepClearOwner:
+				attribute, err = "owner_email", r.client.ClearFlagOwner(ctx, project, key)
+			case stepSetOwner:
+				attribute, err = "owner_email", r.client.SetFlagOwner(ctx, project, key, plan.OwnerEmail.ValueString())
+			case stepVariations:
+				if ok, wrote := r.reconcileVariations(ctx, project, key, plan.Variations, &resp.Diagnostics); !ok {
+					if i == 0 && !wrote {
+						keepPriorState(req, resp)
+					}
+					return errReported
+				}
+			case stepArchive:
+				err = r.client.ArchiveFlag(ctx, project, key)
+			}
+			if client.IsPreconditionFailed(err) {
+				return err
+			}
+			if err != nil {
+				resp.Diagnostics.AddError(updateStepSummary(step, attribute, key), updateStepDetail(err, attribute))
+				if i == 0 {
+					// Nothing was written: state stays as it was. A failure
+					// after an earlier step landed records the plan (see
+					// the provider docs on partial updates).
+					keepPriorState(req, resp)
+				}
+				return errReported
+			}
+		}
+		return nil
+	}
+	// A retry runs the steps that move the flag from what the re-read found
+	// to the plan, not from prior state: a step that fit prior state may no
+	// longer fit the flag (an edit to a flag archived in the meantime).
+	reread := func() (any, string, error) {
+		var etag string
+		f, err := r.client.GetFlag(ctx, project, key, client.CaptureETag(&etag))
 		if err != nil {
-			resp.Diagnostics.AddError(updateStepSummary(step, attribute, key), updateStepDetail(err, attribute))
-			return
+			return nil, "", err
 		}
+		current := flagToResourceModel(ctx, project, f, state, &resp.Diagnostics)
+		steps = planFlagUpdate(ctx, plan, current, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return nil, "", errReported
+		}
+		// Archived in Featureflip, as the plan has it, but the plan also
+		// changes what the API refuses on an archived flag: those changes
+		// were meant to land before the archive.
+		if current.Archived.ValueBool() && !state.Archived.ValueBool() && len(archivedFlagRefusals(steps)) > 0 {
+			resp.Diagnostics.AddError(conflictSummary("featureflip_feature_flag", key),
+				fmt.Sprintf("Changed: archived. The plan also changes %s, which Featureflip refuses on an archived flag.\n\n%s",
+					strings.Join(archivedFlagRefusals(steps), ", "), conflictDetail))
+			return nil, "", errReported
+		}
+		return current, etag, nil
+	}
+	ok, err := writeIfUnchanged(ctx, req, resp, "featureflip_feature_flag", key, storedETag(ctx, req.Private, privateETag), run, reread)
+	if !ok || err == errReported {
+		return
+	}
+	if err != nil {
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_feature_flag %q failed", key), "featureflip_feature_flag", key, err)
+		return
 	}
 
-	f, err := r.client.GetFlag(ctx, project, key)
+	var newETag string
+	f, err := r.client.GetFlag(ctx, project, key, client.CaptureETag(&newETag))
 	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_feature_flag %q after update failed", key), err.Error())
+		keepPlanAfterWrite(ctx, req, resp, fmt.Sprintf("Re-reading featureflip_feature_flag %q after update failed", key), err, privateETag)
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, newETag, &resp.Diagnostics)
 	m := flagToResourceModel(ctx, project, f, plan, &resp.Diagnostics)
 	// Unmanaged lifecycle attributes were planned from state. Keep that value
 	// even if the dashboard moved it since the plan, or Terraform reports an
@@ -510,16 +585,16 @@ func updateStepDetail(err error, attribute string) string {
 // reconcileVariations converges server variations to the planned list, keyed
 // by variation key: extra keys are deleted, missing keys added, matching keys
 // updated (unconditional PUT — idempotent upstream).
-func (r *featureFlagResource) reconcileVariations(ctx context.Context, project, flag string, planned types.List, diags *diag.Diagnostics) bool {
+func (r *featureFlagResource) reconcileVariations(ctx context.Context, project, flag string, planned types.List, diags *diag.Diagnostics) (ok, wrote bool) {
 	var pv []variationModel
 	diags.Append(planned.ElementsAs(ctx, &pv, false)...)
 	if diags.HasError() {
-		return false
+		return false, false
 	}
 	f, err := r.client.GetFlag(ctx, project, flag)
 	if err != nil {
 		diags.AddError("Reading flag variations for reconciliation failed", err.Error())
-		return false
+		return false, false
 	}
 	serverByKey := make(map[string]client.Variation, len(f.Variations))
 	for _, v := range f.Variations {
@@ -539,8 +614,9 @@ func (r *featureFlagResource) reconcileVariations(ctx context.Context, project, 
 		}
 		if err != nil {
 			diags.AddError(fmt.Sprintf("Reconciling variation %q failed", k), err.Error())
-			return false
+			return false, wrote
 		}
+		wrote = true
 	}
 	for k, sv := range serverByKey {
 		if err := r.client.DeleteVariation(ctx, project, flag, sv.ID); err != nil {
@@ -549,10 +625,11 @@ func (r *featureFlagResource) reconcileVariations(ctx context.Context, project, 
 				msg += "\n\nThe variation is referenced by targeting rules or used as a default/prerequisite variation. Update those references first."
 			}
 			diags.AddError(fmt.Sprintf("Deleting variation %q failed", k), msg)
-			return false
+			return false, wrote
 		}
+		wrote = true
 	}
-	return true
+	return true, wrote
 }
 
 func (r *featureFlagResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

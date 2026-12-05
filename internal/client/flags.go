@@ -83,16 +83,16 @@ func (c *Client) CreateFlag(ctx context.Context, project string, req CreateFlagR
 	return &out, nil
 }
 
-func (c *Client) GetFlag(ctx context.Context, project, key string) (*Flag, error) {
+func (c *Client) GetFlag(ctx context.Context, project, key string, opts ...Option) (*Flag, error) {
 	var out Flag
-	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "flags", key), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "flags", key), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateFlag(ctx context.Context, project, key string, req UpdateFlagRequest) error {
-	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "flags", key), nil, req, nil)
+func (c *Client) UpdateFlag(ctx context.Context, project, key string, req UpdateFlagRequest, opts ...Option) error {
+	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "flags", key), nil, req, nil, opts...)
 }
 
 type setFlagExpiryRequest struct {

@@ -75,11 +75,12 @@ func TestFlagTriggerUpdateWithoutKeeperChangeDoesNotRotate(t *testing.T) {
 	plan.Enabled = types.BoolValue(false)
 	f, got, resp := runTriggerUpdate(t, map[string]func(w http.ResponseWriter){
 		"PUT " + triggersPath + "/t1": replyJSON(200, apiTrigger(false, "old1")),
+		"GET " + triggersPath + "/t1": replyJSON(200, apiTrigger(false, "old1")),
 	}, baseTrigger("1"), plan)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}
-	if !slices.Equal(f.calls, []string{"PUT " + triggersPath + "/t1"}) {
+	if !slices.Equal(f.calls, []string{"PUT " + triggersPath + "/t1", "GET " + triggersPath + "/t1"}) {
 		t.Errorf("calls = %v", f.calls)
 	}
 	if got.Secret.ValueString() != "fft_old1" || got.Enabled.ValueBool() {

@@ -75,25 +75,25 @@ func (c *Client) flagEnvPath(project, flag, env string, extra ...string) string 
 	return c.orgPath(parts...)
 }
 
-func (c *Client) GetFlagEnvConfig(ctx context.Context, project, flag, env string) (*FlagEnvConfig, error) {
+func (c *Client) GetFlagEnvConfig(ctx context.Context, project, flag, env string, opts ...Option) (*FlagEnvConfig, error) {
 	var out FlagEnvConfig
-	if err := c.do(ctx, http.MethodGet, c.flagEnvPath(project, flag, env), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.flagEnvPath(project, flag, env), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateFlagEnvConfig(ctx context.Context, project, flag, env string, req UpdateFlagEnvConfigRequest) error {
-	return c.do(ctx, http.MethodPut, c.flagEnvPath(project, flag, env), nil, req, nil)
+func (c *Client) UpdateFlagEnvConfig(ctx context.Context, project, flag, env string, req UpdateFlagEnvConfigRequest, opts ...Option) error {
+	return c.do(ctx, http.MethodPut, c.flagEnvPath(project, flag, env), nil, req, nil, opts...)
 }
 
 func (c *Client) ToggleFlag(ctx context.Context, project, flag, env string, enabled bool) error {
 	return c.do(ctx, http.MethodPost, c.flagEnvPath(project, flag, env, "toggle"), nil, map[string]bool{"enabled": enabled}, nil)
 }
 
-func (c *Client) GetTargeting(ctx context.Context, project, flag, env string) (*TargetingConfig, error) {
+func (c *Client) GetTargeting(ctx context.Context, project, flag, env string, opts ...Option) (*TargetingConfig, error) {
 	var out TargetingConfig
-	if err := c.do(ctx, http.MethodGet, c.flagEnvPath(project, flag, env, "targeting"), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.flagEnvPath(project, flag, env, "targeting"), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
