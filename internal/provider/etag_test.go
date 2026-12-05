@@ -877,8 +877,9 @@ func TestFlagUpdateKeepsPriorStateWhenPlanningFails(t *testing.T) {
 
 // An earlier apply renamed the flag, then failed to archive it, and this one
 // runs with -refresh=false: state still has the old name and the ETag from
-// before the rename. The re-read holds the planned name already, so writing
-// it again loses nothing: retried, then archived.
+// before the rename. The re-read holds the planned name already, so the retry
+// runs only what is left: the archive, after a conditional GET with the new
+// ETag.
 func TestFlagUpdateRerunAfterAPartialApply(t *testing.T) {
 	plan := flagAsRead(t)
 	plan.Name = types.StringValue("Renamed")
@@ -886,19 +887,98 @@ func TestFlagUpdateRerunAfterAPartialApply(t *testing.T) {
 	renamed := apiFlag("", false, false)
 	renamed["name"] = "Renamed"
 	f, _, resp := runFlagUpdate(t, flagAsRead(t), plan, map[string]func(http.ResponseWriter){
-		"PUT " + flagRoute:               sequence(replyPreconditionFailed, replyStatus(http.StatusNoContent)),
-		"GET " + flagRoute:               etagSequence(renamed, `"f2"`, `"f3"`),
+		"PUT " + flagRoute:               replyPreconditionFailed,
+		"GET " + flagRoute:               etagSequence(renamed, `"f2"`, `"f2"`, `"f3"`),
 		"POST " + flagRoute + "/archive": replyStatus(http.StatusNoContent),
 	})
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}
-	if got := f.ifMatchOf("PUT " + flagRoute); !slices.Equal(got, []string{`"f1"`, `"f2"`}) {
+	want := []string{"PUT " + flagRoute, "GET " + flagRoute, "GET " + flagRoute, "POST " + flagRoute + "/archive", "GET " + flagRoute}
+	if !slices.Equal(f.calls, want) {
+		t.Fatalf("calls = %v, want %v", f.calls, want)
+	}
+	if !slices.Equal(f.ifMatch, []string{`"f1"`, "", `"f2"`, "", ""}) {
+		t.Errorf("If-Match per call = %q", f.ifMatch)
+	}
+}
+
+// The plan renames the flag and archives it; someone archived it in the
+// dashboard first. Archived matches the plan, but the rename must land before
+// the archive and Featureflip refuses it now. A conflict naming archived, not
+// a retried PUT that fails with the plan recorded.
+func TestFlagUpdateRefusesARenameOfAFlagArchivedMeanwhile(t *testing.T) {
+	plan := flagAsRead(t)
+	plan.Name = types.StringValue("Renamed")
+	plan.Archived = types.BoolValue(true)
+	f, req, resp := runFlagUpdate(t, flagAsRead(t), plan, map[string]func(http.ResponseWriter){
+		"PUT " + flagRoute: sequence(replyPreconditionFailed,
+			replyJSON(http.StatusBadRequest, map[string]any{"error": "validation", "message": "Cannot update an archived flag"})),
+		"GET " + flagRoute: etagSequence(apiFlag("", false, true), `"f2"`),
+	})
+	requireConcurrencyError(t, resp.Diagnostics, `featureflip_feature_flag "k"`, "archived")
+	if !slices.Equal(f.calls, []string{"PUT " + flagRoute, "GET " + flagRoute}) {
+		t.Errorf("calls = %v: nothing may be retried", f.calls)
+	}
+	requirePriorState(t, req, resp)
+}
+
+// The same with an owner change: its endpoint refuses an archived flag too.
+func TestFlagUpdateRefusesAnOwnerChangeOnAFlagArchivedMeanwhile(t *testing.T) {
+	plan := flagAsRead(t)
+	plan.OwnerEmail = types.StringValue("owner@example.com")
+	plan.Archived = types.BoolValue(true)
+	f, req, resp := runFlagUpdate(t, flagAsRead(t), plan, map[string]func(http.ResponseWriter){
+		"GET " + flagRoute: sequence(replyPreconditionFailed, etagSequence(apiFlag("", false, true), `"f2"`)),
+		"PUT " + flagRoute + "/owner": replyJSON(http.StatusBadRequest,
+			map[string]any{"error": "validation", "message": "Cannot update an archived flag"}),
+	})
+	requireConcurrencyError(t, resp.Diagnostics, `featureflip_feature_flag "k"`, "archived")
+	requireNoWrites(t, f)
+	requirePriorState(t, req, resp)
+}
+
+// The plan restores and renames the flag; someone restored it in the dashboard
+// first. The retry runs the steps from the re-read: the PUT alone, carrying
+// the new ETag, rather than a restore with a PUT that checks nothing.
+func TestFlagUpdateRetriesWithStepsFromTheReread(t *testing.T) {
+	plan := flagAsRead(t)
+	plan.Name = types.StringValue("Renamed")
+	state := flagAsRead(t)
+	state.Archived = types.BoolValue(true)
+	f, _, resp := runFlagUpdate(t, state, plan, map[string]func(http.ResponseWriter){
+		"GET " + flagRoute:               sequence(replyPreconditionFailed, etagSequence(apiFlag("", false, false), `"f2"`, `"f3"`)),
+		"POST " + flagRoute + "/restore": replyStatus(http.StatusNoContent),
+		"PUT " + flagRoute:               replyStatus(http.StatusNoContent),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	want := []string{"GET " + flagRoute, "GET " + flagRoute, "PUT " + flagRoute, "GET " + flagRoute}
+	if !slices.Equal(f.calls, want) {
+		t.Fatalf("calls = %v, want %v", f.calls, want)
+	}
+	if got := f.ifMatchOf("PUT " + flagRoute); !slices.Equal(got, []string{`"f2"`}) {
 		t.Errorf("PUT If-Match = %q", got)
 	}
-	if !slices.Contains(f.calls, "POST "+flagRoute+"/archive") {
-		t.Errorf("calls = %v: the archive must follow", f.calls)
+}
+
+// The first write fails outright: nothing was written, so the prior state is
+// kept rather than the plan.
+func TestFlagUpdateKeepsPriorStateWhenTheFirstWriteFails(t *testing.T) {
+	plan := flagAsRead(t)
+	plan.Name = types.StringValue("Renamed")
+	plan.Archived = types.BoolValue(true)
+	f, req, resp := runFlagUpdate(t, flagAsRead(t), plan, map[string]func(http.ResponseWriter){
+		"PUT " + flagRoute: replyServerError,
+	})
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
 	}
+	if !slices.Equal(f.calls, []string{"PUT " + flagRoute}) {
+		t.Errorf("calls = %v", f.calls)
+	}
+	requirePriorState(t, req, resp)
 }
 
 const flagEnvRoute = "/projects/p/flags/f/environments/production"
@@ -1044,6 +1124,32 @@ func TestFlagEnvironmentUpdateRetriesWhenTheRulesAlreadyHoldThePlan(t *testing.T
 	}
 }
 
+// The update adds a rule configured with no description and three
+// conditions. Our own write landed, but its reply was a 503 and the client's
+// resend got a 412. The re-read shows the new rule as the API keeps it: ""
+// for the description, conditions in its own order. It has no entry in state
+// yet, so it is normalized against the plan's rule at its position: the rules
+// match the plan, and the update retries.
+func TestFlagEnvironmentUpdateRetriesWhenItsOwnNewRuleLanded(t *testing.T) {
+	state := flagEnvPlan(flagEnvRule("r1", "beta", 10))
+	plan := flagEnvPlan(flagEnvRule("r1", "beta", 10), undescribedRule(t, types.StringUnknown()))
+
+	before := apiTargeting("beta", 10)
+	landed := withUndescribedRule(apiTargeting("beta", 10))
+	unavailable := replyJSON(http.StatusServiceUnavailable, map[string]any{"error": "unavailable", "message": "busy", "retry_after": 0})
+	routes := flagEnvRoutes(sequence(etagSequence(before, `"t1"`), etagSequence(landed, `"t2"`)))
+	routes["PUT "+flagEnvRoute] = sequence(unavailable, replyPreconditionFailed, replyStatus(http.StatusNoContent))
+	routes["PUT "+flagEnvRoute+"/rules/r9"] = replyStatus(http.StatusNoContent)
+	routes["PUT "+flagEnvRoute+"/rules/reorder"] = replyStatus(http.StatusNoContent)
+	api, _, resp := runFlagEnvUpdate(t, routes, state, plan, privateETag, `"c1"`, privateTargetingETag, `"t1"`)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if got := api.ifMatchOf("PUT " + flagEnvRoute); !slices.Equal(got, []string{`"c1"`, `"c1"`, `"c2"`}) {
+		t.Errorf("configuration PUT If-Match = %q: sent, resent after the 503, retried with the re-read's ETag", got)
+	}
+}
+
 func TestFlagEnvironmentUpdateReportsAConfigurationChange(t *testing.T) {
 	routes := flagEnvRoutes(nil)
 	routes["PUT "+flagEnvRoute] = replyPreconditionFailed
@@ -1145,4 +1251,144 @@ func conditionsOf(attrs ...string) []client.Condition {
 		out = append(out, client.Condition{Attribute: a, Operator: "Equals", Values: []string{"x"}})
 	}
 	return out
+}
+
+// A failed PUT, the only write of these updates, wrote nothing: each keeps
+// its prior state rather than recording the plan.
+func TestEnvironmentUpdateKeepsPriorStateWhenThePutFails(t *testing.T) {
+	_, req, resp := runEnvironmentConflict(t, []func(http.ResponseWriter){replyServerError}, nil)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
+	}
+	requirePriorState(t, req, resp)
+}
+
+func TestSegmentUpdateKeepsPriorStateWhenThePutFails(t *testing.T) {
+	_, c := newFakeAPI(t, map[string]func(http.ResponseWriter){"PUT /projects/p/segments/beta": replyServerError})
+	r := &segmentResource{resourceWithClient{client: c}}
+	s := resourceSchema(t, r)
+	plan := segmentState()
+	plan.Name = types.StringValue("Beta 2")
+	req := resource.UpdateRequest{Plan: testPlan(t, s, plan), State: testState(t, s, segmentState()), Config: testConfig(t, s, plan)}
+	seedPrivate(t, &req.Private, privateETag, `"s1"`)
+	resp := planResponse(s, req)
+	r.Update(context.Background(), req, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
+	}
+	requirePriorState(t, req, resp)
+}
+
+func TestWebhookUpdateKeepsPriorStateWhenThePutFails(t *testing.T) {
+	_, req, resp := runWebhookUpdate(t, map[string]func(http.ResponseWriter){"PUT /webhooks/w1": replyServerError}, webhookState(), webhookPlan())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
+	}
+	requirePriorState(t, req, resp)
+}
+
+func TestFlagTriggerUpdateKeepsPriorStateWhenThePutFails(t *testing.T) {
+	plan := baseTrigger("1")
+	plan.Name = types.StringValue("Datadog")
+	_, req, resp := runTriggerUpdateWithETag(t, plan, map[string]func(http.ResponseWriter){
+		"PUT " + triggersPath + "/t1": replyServerError,
+	})
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
+	}
+	requirePriorState(t, req, resp)
+}
+
+func TestFlagEnvironmentUpdateKeepsPriorStateWhenTheConfigPutFails(t *testing.T) {
+	routes := flagEnvRoutes(nil)
+	routes["PUT "+flagEnvRoute] = replyServerError
+	plan := flagEnvPlan()
+	plan.DefaultVariation = types.StringValue("true")
+	api, req, resp := runFlagEnvUpdate(t, routes, flagEnvPlan(), plan, privateETag, `"c1"`)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want an error")
+	}
+	if got := api.ifMatchOf("PUT " + flagEnvRoute); len(got) != 1 {
+		t.Errorf("configuration PUT sent %d times, want once", len(got))
+	}
+	requirePriorState(t, req, resp)
+}
+
+// The trigger changed again between the PUT and the GET that fetches a usable
+// ETag. State takes the PUT's response, which is what the plan asked for, and
+// the PUT's ETag: it matches no version, so the next write re-reads and finds
+// the change.
+func TestFlagTriggerUpdateKeepsThePutsResponse(t *testing.T) {
+	plan := baseTrigger("1")
+	plan.Name = types.StringValue("Datadog")
+	renamed := apiTrigger(true, "old1")
+	renamed["name"] = "Datadog"
+	renamedAgain := apiTrigger(true, "old1")
+	renamedAgain["name"] = "Renamed again"
+	_, _, resp := runTriggerUpdateWithETag(t, plan, map[string]func(http.ResponseWriter){
+		"PUT " + triggersPath + "/t1": withETag(`"t-put"`, replyJSON(http.StatusOK, renamed)),
+		"GET " + triggersPath + "/t1": withETag(`"t-get"`, replyJSON(http.StatusOK, renamedAgain)),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got flagTriggerModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Name.ValueString() != "Datadog" {
+		t.Errorf("name in state = %q, want the PUT's", got.Name.ValueString())
+	}
+	if etag := storedETag(context.Background(), resp.Private, privateETag); etag != `"t-put"` {
+		t.Errorf("kept ETag %q, want the PUT's", etag)
+	}
+}
+
+// undescribedRule is a rule configured with no description and three
+// conditions, a, b and c.
+func undescribedRule(t *testing.T, id types.String) attr.Value {
+	t.Helper()
+	var d diag.Diagnostics
+	group := types.ObjectValueMust(conditionGroupAttrTypes(), map[string]attr.Value{
+		"operator": types.StringValue("And"), "conditions": conditionsToList(context.Background(), conditionsOf("a", "b", "c"), &d),
+	})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	return types.ObjectValueMust(ruleAttrTypes(), map[string]attr.Value{
+		"id": id, "description": types.StringNull(), "variation": types.StringValue("true"),
+		"rollout_percentage": types.Int64Null(), "segment": types.StringNull(), "bucket_by": types.StringValue("user_id"),
+		"condition_groups": types.ListValueMust(types.ObjectType{AttrTypes: conditionGroupAttrTypes()}, []attr.Value{group}),
+	})
+}
+
+// withUndescribedRule adds undescribedRule as the API returns it: rule r9,
+// with "" for its description and its conditions in another order.
+func withUndescribedRule(targeting map[string]any) map[string]any {
+	targeting["rules"] = append(targeting["rules"].([]map[string]any), map[string]any{
+		"id": "r9", "priority": 1, "description": "", "variationId": "v1", "bucketBy": "user_id",
+		"conditionGroups": []any{map[string]any{"operator": "And", "conditions": conditionsOf("c", "a", "b")}},
+	})
+	return targeting
+}
+
+// A failed read-back recorded the plan, so the rule that update added is in
+// state with no ID. Read normalizes it by position: no drift on the next plan.
+func TestFlagEnvironmentReadNormalizesARuleRecordedWithoutAnID(t *testing.T) {
+	ctx := context.Background()
+	_, c := newFakeAPI(t, flagEnvRoutes(etagSequence(withUndescribedRule(apiTargeting("beta", 10)), `"t1"`)))
+	r := &flagEnvironmentResource{resourceWithClient{client: c}}
+	s := resourceSchema(t, r)
+	state := flagEnvPlan(flagEnvRule("r1", "beta", 10), undescribedRule(t, types.StringNull()))
+	resp := resource.ReadResponse{State: testState(t, s, state)}
+	r.Read(ctx, resource.ReadRequest{State: testState(t, s, state)}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got flagEnvModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+	want := flagEnvPlan(flagEnvRule("r1", "beta", 10), undescribedRule(t, types.StringValue("r9")))
+	if !got.Rules.Equal(want.Rules) {
+		t.Errorf("rules after Read:\n got %v\nwant %v", got.Rules, want.Rules)
+	}
 }

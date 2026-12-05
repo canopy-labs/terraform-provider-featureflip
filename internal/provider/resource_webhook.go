@@ -319,6 +319,9 @@ func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest
 	if err != nil {
 		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_webhook %q failed", plan.Name.ValueString()),
 			"featureflip_webhook", plan.Name.ValueString(), err)
+		// The one write failed: state keeps what it held. (After a gateway
+		// error it may have landed; the next refresh reads it.)
+		keepPriorState(req, resp)
 		return
 	}
 	var etag string

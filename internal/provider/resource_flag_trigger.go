@@ -156,6 +156,12 @@ func rotationRequested(plan, state flagTriggerModel) bool {
 	return !plan.RotationKeepers.Equal(state.RotationKeepers)
 }
 
+// sameTrigger compares what applyTrigger sets.
+func sameTrigger(a, b flagTriggerModel) bool {
+	return a.ID.Equal(b.ID) && a.Name.Equal(b.Name) && a.Description.Equal(b.Description) &&
+		a.Action.Equal(b.Action) && a.Enabled.Equal(b.Enabled) && a.SecretLastFour.Equal(b.SecretLastFour)
+}
+
 func (r *flagTriggerResource) applyTrigger(m *flagTriggerModel, t *client.FlagTrigger) {
 	m.ID = types.StringValue(t.ID)
 	m.Name = types.StringValue(t.Name)
@@ -252,12 +258,13 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 	// A keepers-only change skips the PUT, which would write an audit row for nothing.
 	if !plan.Name.Equal(state.Name) || !plan.Description.Equal(state.Description) || !plan.Enabled.Equal(state.Enabled) {
 		var updated *client.FlagTrigger
+		var putETag string
 		put := func(ifMatch string) (err error) {
 			updated, err = r.client.UpdateFlagTrigger(ctx, project, flag, env, id, client.UpdateFlagTriggerRequest{
 				Name:        plan.Name.ValueString(),
 				Description: plan.Description.ValueStringPointer(),
 				Enabled:     plan.Enabled.ValueBool(),
-			}, client.IfMatch(ifMatch))
+			}, client.IfMatch(ifMatch), client.CaptureETag(&putETag))
 			return err
 		}
 		reread := func() (any, string, error) {
@@ -277,19 +284,32 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 		if err != nil {
 			addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_flag_trigger %q failed", plan.Name.ValueString()),
 				"featureflip_flag_trigger", plan.Name.ValueString(), err)
+			// The one write failed: state keeps what it held. (After a gateway
+			// error it may have landed; the next refresh reads it.)
+			keepPriorState(req, resp)
 			return
 		}
+		// State takes what the PUT wrote: a read after it could already show
+		// a later change, which would differ from the plan.
 		r.applyTrigger(&plan, updated)
 		if !rotate {
 			// The PUT's own ETag is computed from the server's in-memory result,
 			// whose updatedAt is finer than the database keeps, so a GET's
-			// differs from it (see etag.go). Keep a GET's. If that read fails,
-			// the PUT's response stands and no ETag is kept.
+			// differs from it (see etag.go). Keep a GET's when the GET shows
+			// what the PUT wrote. Otherwise keep the PUT's: it matches no
+			// version, so the next write re-reads and compares with state,
+			// which catches the change made since. If the read fails, no ETag
+			// is kept.
 			var etag string
-			if t, err := r.client.GetFlagTrigger(ctx, project, flag, env, id, client.CaptureETag(&etag)); err == nil {
-				r.applyTrigger(&plan, t)
-			} else {
+			t, err := r.client.GetFlagTrigger(ctx, project, flag, env, id, client.CaptureETag(&etag))
+			if err != nil {
 				etag = ""
+			} else {
+				read := plan
+				r.applyTrigger(&read, t)
+				if !sameTrigger(read, plan) {
+					etag = putETag
+				}
 			}
 			storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 		}

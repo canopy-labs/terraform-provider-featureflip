@@ -180,6 +180,9 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if err != nil {
 		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_environment %q failed", key), "featureflip_environment", key, err)
+		// The one write failed: state keeps what it held. (After a gateway
+		// error it may have landed; the next refresh reads it.)
+		keepPriorState(req, resp)
 		return
 	}
 	m, etag, err := r.read(ctx, project, key)

@@ -101,12 +101,16 @@ that changed. When the API refuses an update, the provider reads the object agai
 every attribute, including ones the configuration leaves out but the plan carries over, with the
 state the plan was made from and with the plan. An attribute is a conflict only when its new value
 matches neither: one that already holds the planned value loses nothing when it is written again.
-With no conflict, the update is sent once more against the new version. That covers changes to
+With no conflict, the update is sent once more against the new version, moving the object from
+what was read to the plan: what already holds the planned value is not written again. That covers changes to
 what Terraform doesn't keep in state (a webhook delivery failing, a flag trigger firing, a
 webhook's signing secrets changing) and changes that already match the plan (an earlier attempt of
-the same update that went through although the response was lost). A refused update leaves the
-state as it was. If the retry is refused too while still nothing Terraform manages changed, the
-object kept changing on the server during the update: apply again.
+the same update that went through although the response was lost). One exception: a
+`featureflip_feature_flag` archived in Featureflip, as the plan has it, is a conflict on `archived`
+when the plan also changes something Featureflip refuses on an archived flag (its name, say), since
+that change had to land before the archive. A refused update leaves the state as it was, and so
+does an update whose first write fails. If the retry is refused too while still nothing Terraform
+manages changed, the object kept changing on the server during the update: apply again.
 
 A running `featureflip_rollout_ramp` advancing a rule whose `rollout_percentage` a
 `featureflip_flag_environment` sets does count: the API doesn't say which rules a ramp owns, so

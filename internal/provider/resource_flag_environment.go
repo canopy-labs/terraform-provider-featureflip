@@ -340,7 +340,7 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 			return etags, err
 		}
 		diags.AddError(fmt.Sprintf("Updating flag environment config for %s/%s/%s failed", project, flag, env), err.Error())
-		return etags, nil
+		return etags, errNotWritten // the first write
 	}
 
 	// --- toggle ---
@@ -455,6 +455,8 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 	plan.Enabled = types.BoolValue(cfg.IsEnabled)
 	return etags, nil
 }
+
+func knownString(v types.String) bool { return !v.IsNull() && !v.IsUnknown() }
 
 // errNotWritten is apply failing before its first write, with the failure
 // already in diags.
@@ -601,7 +603,11 @@ func (r *flagEnvironmentResource) Update(ctx context.Context, req resource.Updat
 		if resp.Diagnostics.Append(req.State.Get(ctx, &state)...); resp.Diagnostics.HasError() {
 			return nil, flagEnvETags{}, errReported
 		}
-		m, etags, found := r.read(ctx, state, &resp.Diagnostics)
+		var plannedRules []ruleModel
+		if !planned.Rules.IsNull() && !planned.Rules.IsUnknown() {
+			resp.Diagnostics.Append(planned.Rules.ElementsAs(ctx, &plannedRules, false)...)
+		}
+		m, etags, found := r.read(ctx, state, plannedRules, &resp.Diagnostics)
 		if !found {
 			return nil, etags, fmt.Errorf("%s no longer exists", addr)
 		}
@@ -637,7 +643,7 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	m, etags, found := r.read(ctx, state, &resp.Diagnostics)
+	m, etags, found := r.read(ctx, state, nil, &resp.Diagnostics)
 	if !found {
 		resp.State.RemoveResource(ctx)
 		return
@@ -653,7 +659,11 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 // read is the flag-environment as Read maps it from state, and the ETags of
 // its reads. found is false when the flag or environment no longer exists;
 // other failures are added to diags.
-func (r *flagEnvironmentResource) read(ctx context.Context, state flagEnvModel, diags *diag.Diagnostics) (_ flagEnvModel, etags flagEnvETags, found bool) {
+// read refreshes state from the API. planned, when given, holds the rules of
+// the plan being applied: a rule that is not in state yet (one this update
+// added) is normalized against the planned rule at its position instead,
+// provided that rule has no ID yet or the same one.
+func (r *flagEnvironmentResource) read(ctx context.Context, state flagEnvModel, planned []ruleModel, diags *diag.Diagnostics) (_ flagEnvModel, etags flagEnvETags, found bool) {
 	project, flag, env := state.Project.ValueString(), state.Flag.ValueString(), state.Environment.ValueString()
 
 	_, varKeyByID, _, err := r.variationMaps(ctx, project, flag)
@@ -706,6 +716,11 @@ func (r *flagEnvironmentResource) read(ctx context.Context, state flagEnvModel, 
 		if diags.HasError() {
 			return state, etags, true
 		}
+		if planned == nil {
+			// A rule recorded with the plan after a failed read-back has no
+			// ID yet: it is normalized against its position the same way.
+			planned = priorRules
+		}
 		priorByID := make(map[string]ruleModel, len(priorRules))
 		for _, p := range priorRules {
 			if !p.ID.IsNull() && !p.ID.IsUnknown() {
@@ -736,8 +751,11 @@ func (r *flagEnvironmentResource) read(ctx context.Context, state flagEnvModel, 
 			}
 		}
 		rms := make([]ruleModel, 0, len(tc.Rules))
-		for _, rule := range tc.Rules {
+		for i, rule := range tc.Rules {
 			prior, hasPrior := priorByID[rule.ID]
+			if !hasPrior && i < len(planned) && (!knownString(planned[i].ID) || planned[i].ID.ValueString() == rule.ID) {
+				prior, hasPrior = planned[i], true
+			}
 
 			m := ruleModel{
 				ID:          types.StringValue(rule.ID),

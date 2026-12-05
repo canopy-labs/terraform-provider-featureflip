@@ -189,6 +189,9 @@ func (r *segmentResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	if err != nil {
 		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_segment %q failed", key), "featureflip_segment", key, err)
+		// The one write failed: state keeps what it held. (After a gateway
+		// error it may have landed; the next refresh reads it.)
+		keepPriorState(req, resp)
 		return
 	}
 	// Realigned to the plan — see read.
