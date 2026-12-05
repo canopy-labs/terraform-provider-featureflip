@@ -344,6 +344,31 @@ func (r *changeFreezeResource) otherProject(ctx context.Context, plan, state typ
 	return !namesProject(p, state.ValueString()), nil
 }
 
+// projectMoved checks, before Update writes anything, that a respelled
+// project still names the window's project. ModifyPlan decides that when it
+// can, but with the provider configuration unknown at plan time it has no
+// client and plans an update; the PATCH can't move a window, so applying it
+// would record a project the window isn't in. It returns why the update must
+// stop, or "" to proceed.
+func (r *changeFreezeResource) projectMoved(ctx context.Context, plan, state types.String) string {
+	if plan.IsNull() || plan.IsUnknown() || state.IsNull() || plan.Equal(state) {
+		return ""
+	}
+	p, err := r.client.GetProject(ctx, plan.ValueString())
+	switch {
+	case client.IsNotFound(err):
+	case err != nil:
+		return fmt.Sprintf("Checking that project %q is the window's project (%q) failed, so nothing was changed: %s",
+			plan.ValueString(), state.ValueString(), err)
+	case namesProject(p, state.ValueString()):
+		return ""
+	}
+	return fmt.Sprintf("project changed from %q to %q, which is another project. A window can't move between "+
+		"projects: it must be replaced, which this plan did not show (the provider configuration was not known when "+
+		"it was planned). Nothing was changed; run terraform plan again to see the replacement.",
+		state.ValueString(), plan.ValueString())
+}
+
 // namesProject reports whether ref is p's key or id.
 func namesProject(p *client.Project, ref string) bool {
 	return ref == p.Key || strings.EqualFold(ref, p.ID)
@@ -633,6 +658,12 @@ func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRe
 	}
 	id := state.ID.ValueString()
 	plan.ID = state.ID
+	if msg := r.projectMoved(ctx, plan.Project, state.Project); msg != "" {
+		// Nothing is written: keep the prior state, not the plan.
+		resp.Diagnostics.AddAttributeError(path.Root("project"), "Change freeze project changed", msg)
+		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+		return
+	}
 	if plan.EndsAt.IsNull() && !state.EndsAt.IsNull() {
 		// ends_at was unknown when planned and turned out null. Clearing it
 		// needs a new window, which only a plan that knows the value can make.

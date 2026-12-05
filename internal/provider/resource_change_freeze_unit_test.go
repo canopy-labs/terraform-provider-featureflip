@@ -917,3 +917,52 @@ func TestChangeFreezeUnresolvableProjectDoesNotReplace(t *testing.T) {
 		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
 	}
 }
+
+// With the provider configuration unknown at plan time ModifyPlan has no
+// client, so a real project change is planned as an update. Update checks it
+// before writing: another project stops it with the prior state kept.
+func TestChangeFreezeUpdateRefusesAnUnplannedProjectMove(t *testing.T) {
+	for name, reply := range map[string]func(w http.ResponseWriter){
+		"another project": replyJSON(200, apiProject(otherProjectID, "other")),
+		"no such project": replyStatus(404),
+		"lookup failed":   replyJSON(500, map[string]any{"error": "internal", "message": "boom"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan, state := planFreeze(), stateFreeze(client.FreezeActive)
+			plan.Project, plan.Name = types.StringValue("other"), types.StringValue("Renamed")
+			f, r := newFreezeResource(t, map[string]func(w http.ResponseWriter){"GET /projects/other": reply})
+			s := resourceSchema(t, r)
+			req := resource.UpdateRequest{Plan: testPlan(t, s, plan), Config: testConfig(t, s, plan), State: testState(t, s, state)}
+			initPrivate(&req.Private)
+			resp := resource.UpdateResponse{State: testState(t, s, plan)}
+			initPrivate(&resp.Private)
+			r.Update(context.Background(), req, &resp)
+			var got changeFreezeModel
+			if d := resp.State.Get(context.Background(), &got); d.HasError() {
+				t.Fatal(d)
+			}
+			if !resp.Diagnostics.HasError() || !reflect.DeepEqual(got, state) || !slices.Equal(f.calls, []string{"GET /projects/other"}) {
+				t.Errorf("diags %v calls %v state %+v", resp.Diagnostics, f.calls, got)
+			}
+		})
+	}
+}
+
+// The same project spelled by id proceeds as an ordinary update.
+func TestChangeFreezeUpdateAcceptsTheSameProjectRespelled(t *testing.T) {
+	plan, state := planFreeze(), stateFreeze(client.FreezeActive)
+	plan.Project, plan.Name = types.StringValue(webProjectID), types.StringValue("Renamed")
+	renamed := apiFreeze(client.FreezeActive)
+	renamed["name"] = "Renamed"
+	f, got, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
+		"GET /projects/" + webProjectID: replyJSON(200, apiProject(webProjectID, "web")),
+		"PATCH " + freezePath:           replyJSON(200, renamed),
+	}, plan, state, `"v7"`)
+	if resp.Diagnostics.HasError() || got.Project.ValueString() != webProjectID || got.Name.ValueString() != "Renamed" ||
+		!slices.Equal(f.calls, []string{"GET /projects/" + webProjectID, "PATCH " + freezePath}) {
+		t.Errorf("diags %v calls %v state %+v", resp.Diagnostics, f.calls, got)
+	}
+	if body := jsonBody(t, f.bodies["PATCH "+freezePath]); body["name"] != "Renamed" {
+		t.Errorf("patch body = %v", body)
+	}
+}
