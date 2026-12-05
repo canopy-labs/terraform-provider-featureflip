@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
@@ -278,17 +279,6 @@ func TestChangeFreezeImportFillsEverything(t *testing.T) {
 	}
 }
 
-func TestChangeFreezeReadKeepsAProjectGivenByID(t *testing.T) {
-	state := stateFreeze(client.FreezeUpcoming)
-	state.Project = types.StringValue("0199a8c4-0000-7000-8000-000000000001")
-	got, _ := runFreezeRead(t, map[string]func(w http.ResponseWriter){
-		"GET " + freezePath: replyJSON(200, apiFreeze(client.FreezeUpcoming)),
-	}, state)
-	if got.Project != state.Project {
-		t.Errorf("project = %v", got.Project)
-	}
-}
-
 func TestChangeFreezeDestroyDeletesAnUpcomingWindow(t *testing.T) {
 	f, resp := runFreezeDelete(t, map[string]func(w http.ResponseWriter){
 		"GET " + freezePath:    replyJSON(200, apiFreeze(client.FreezeUpcoming)),
@@ -315,13 +305,6 @@ func TestChangeFreezeDestroyDropsAnEndedWindow(t *testing.T) {
 	})
 	if resp.Diagnostics.HasError() || !slices.Equal(f.calls, []string{"GET " + freezePath}) {
 		t.Errorf("diags %v calls %v", resp.Diagnostics, f.calls)
-	}
-}
-
-func TestChangeFreezeDestroyToleratesAGoneWindow(t *testing.T) {
-	_, resp := runFreezeDelete(t, map[string]func(w http.ResponseWriter){"GET " + freezePath: replyStatus(404)})
-	if resp.Diagnostics.HasError() {
-		t.Error(resp.Diagnostics)
 	}
 }
 
@@ -448,74 +431,6 @@ func TestChangeFreezeUpdateActiveStartReportsTheAPIRefusal(t *testing.T) {
 	}
 }
 
-func TestChangeFreezeUpdateStaleETagSaysSo(t *testing.T) {
-	plan := planFreeze()
-	plan.Name = types.StringValue("Renamed")
-	_, _, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
-		"PATCH " + freezePath: replyJSON(412, map[string]any{"error": "precondition_failed", "message": "The resource has changed."}),
-	}, plan, stateFreeze(client.FreezeUpcoming), `"v7"`)
-	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Detail(), "edited outside Terraform") {
-		t.Errorf("diags = %v", resp.Diagnostics)
-	}
-}
-
-func runFreezeModifyPlan(t *testing.T, plan, state changeFreezeModel, now time.Time) resource.ModifyPlanResponse {
-	t.Helper()
-	prev := freezeClock
-	freezeClock = func() time.Time { return now }
-	t.Cleanup(func() { freezeClock = prev })
-	r := &changeFreezeResource{}
-	s := resourceSchema(t, r)
-	p := testPlan(t, s, plan)
-	resp := resource.ModifyPlanResponse{Plan: p}
-	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
-		Plan: p, State: testState(t, s, state), Config: testConfig(t, s, plan),
-	}, &resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
-	}
-	return resp
-}
-
-func TestChangeFreezeEditingAnEndedWindowReplacesIt(t *testing.T) {
-	plan := planFreeze()
-	plan.StartsAt, plan.EndsAt = types.StringValue("2100-01-07T17:00:00Z"), types.StringValue("2100-01-10T08:00:00Z")
-	resp := runFreezeModifyPlan(t, plan, stateFreeze(client.FreezeEnded), time.Date(2099, 12, 30, 0, 0, 0, 0, time.UTC))
-	want := path.Paths{path.Root("starts_at"), path.Root("ends_at")}
-	if !reflect.DeepEqual(resp.RequiresReplace, want) {
-		t.Errorf("RequiresReplace = %v", resp.RequiresReplace)
-	}
-}
-
-// The last refresh said Active, but ends_at has passed since: it is ended.
-func TestChangeFreezeWindowPastItsEndCountsAsEnded(t *testing.T) {
-	plan := planFreeze()
-	plan.Reason = types.StringValue("Next release")
-	resp := runFreezeModifyPlan(t, plan, stateFreeze(client.FreezeActive), time.Date(2099, 12, 27, 8, 0, 0, 0, time.UTC))
-	if !reflect.DeepEqual(resp.RequiresReplace, path.Paths{path.Root("reason")}) {
-		t.Errorf("RequiresReplace = %v", resp.RequiresReplace)
-	}
-}
-
-func TestChangeFreezeEditingAnActiveWindowUpdatesInPlace(t *testing.T) {
-	plan := planFreeze()
-	plan.Reason = types.StringValue("Next release")
-	resp := runFreezeModifyPlan(t, plan, stateFreeze(client.FreezeActive), time.Date(2099, 12, 25, 0, 0, 0, 0, time.UTC))
-	if len(resp.RequiresReplace) != 0 {
-		t.Errorf("RequiresReplace = %v", resp.RequiresReplace)
-	}
-}
-
-func TestChangeFreezeEndedWindowRespelledIsNoChange(t *testing.T) {
-	plan := planFreeze()
-	plan.StartsAt = types.StringValue("2099-12-24T17:00:00Z")
-	plan.EnvironmentKeys = freezeKeys("production", "staging")
-	resp := runFreezeModifyPlan(t, plan, stateFreeze(client.FreezeEnded), time.Date(2099, 12, 30, 0, 0, 0, 0, time.UTC))
-	if len(resp.RequiresReplace) != 0 {
-		t.Errorf("RequiresReplace = %v", resp.RequiresReplace)
-	}
-}
-
 func TestChangeFreezeRemovingEndsAtReplaces(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -577,6 +492,322 @@ func TestChangeFreezeValidateConfig(t *testing.T) {
 			}
 			if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Summary(), tc.want) {
 				t.Errorf("diags = %v, want %q", resp.Diagnostics, tc.want)
+			}
+		})
+	}
+}
+
+const (
+	webProjectID   = "0199a8c4-0000-7000-8000-000000000001"
+	otherProjectID = "0199a8c4-0000-7000-8000-000000000002"
+)
+
+func apiProject(id, key string) map[string]any {
+	return map[string]any{"id": id, "key": key, "name": key}
+}
+
+// A project given by id stays in state when it is the window's project: the
+// API answers with the key.
+func TestChangeFreezeReadKeepsAProjectGivenByID(t *testing.T) {
+	state := stateFreeze(client.FreezeUpcoming)
+	state.Project = types.StringValue(webProjectID)
+	got, resp := runFreezeRead(t, map[string]func(w http.ResponseWriter){
+		"GET " + freezePath:             replyJSON(200, apiFreeze(client.FreezeUpcoming)),
+		"GET /projects/" + webProjectID: replyJSON(200, apiProject(webProjectID, "web")),
+	}, state)
+	if resp.Diagnostics.HasError() || got.Project != state.Project {
+		t.Errorf("project = %v (%v)", got.Project, resp.Diagnostics)
+	}
+}
+
+// An id that names another project (or none) is not the window's: the key wins.
+func TestChangeFreezeReadReplacesAWrongProjectID(t *testing.T) {
+	for name, reply := range map[string]func(w http.ResponseWriter){
+		"another project": replyJSON(200, apiProject(otherProjectID, "other")),
+		"no project":      replyStatus(404),
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := stateFreeze(client.FreezeUpcoming)
+			state.Project = types.StringValue(otherProjectID)
+			got, resp := runFreezeRead(t, map[string]func(w http.ResponseWriter){
+				"GET " + freezePath:               replyJSON(200, apiFreeze(client.FreezeUpcoming)),
+				"GET /projects/" + otherProjectID: reply,
+			}, state)
+			if resp.Diagnostics.HasError() || got.Project.ValueString() != "web" {
+				t.Errorf("project = %v (%v)", got.Project, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// Destroy can't trust a 404 on the read: with change freezes switched off for
+// the organization the window is hidden but still enforcing, and end and
+// delete still work. So it ends it, or deletes it, blind.
+func TestChangeFreezeDestroyEndsAHiddenWindow(t *testing.T) {
+	refused := replyJSON(400, map[string]any{"error": "bad_request", "message": "refused"})
+	cases := []struct {
+		name       string
+		end, del   func(w http.ResponseWriter)
+		wantCalls  []string
+		wantFailed bool
+	}{
+		{"active: ended", replyJSON(200, apiFreeze(client.FreezeEnded)), nil,
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end"}, false},
+		{"upcoming: deleted", refused, replyStatus(204),
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath}, false},
+		{"really gone", replyStatus(404), replyStatus(404),
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath}, false},
+		{"already ended", refused, refused,
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath}, false},
+		{"forbidden", replyJSON(403, map[string]any{"error": "forbidden", "message": "no"}), nil,
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := map[string]func(w http.ResponseWriter){
+				"GET " + freezePath:           replyStatus(404),
+				"POST " + freezePath + "/end": tc.end,
+			}
+			if tc.del != nil {
+				routes["DELETE "+freezePath] = tc.del
+			}
+			f, resp := runFreezeDelete(t, routes)
+			if resp.Diagnostics.HasError() != tc.wantFailed || !slices.Equal(f.calls, tc.wantCalls) {
+				t.Errorf("diags %v calls %v", resp.Diagnostics, f.calls)
+			}
+		})
+	}
+}
+
+func preconditionFailed() func(w http.ResponseWriter) {
+	return replyJSON(412, map[string]any{"error": "precondition_failed", "message": "The resource has changed."})
+}
+
+// The ETag moves when the window starts or gains an approval, which touch
+// nothing the update writes: re-read, and resend once with the new ETag.
+func TestChangeFreezeUpdateRetriesAStaleETagWhenItsFieldsAreUntouched(t *testing.T) {
+	plan := planFreeze()
+	plan.Name = types.StringValue("Renamed")
+	renamed := apiFreeze(client.FreezeActive)
+	renamed["name"] = "Renamed"
+	route := "PATCH " + freezePath
+	f, got, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
+		route:               sequence(preconditionFailed(), withETag(`"v10"`, replyJSON(200, renamed))),
+		"GET " + freezePath: withETag(`"v9"`, replyJSON(200, apiFreeze(client.FreezeActive))),
+	}, plan, stateFreeze(client.FreezeUpcoming), `"v7"`)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if !slices.Equal(f.calls, []string{route, "GET " + freezePath, route}) || f.headers[route].Get("If-Match") != `"v9"` {
+		t.Errorf("calls %v, last If-Match %q", f.calls, f.headers[route].Get("If-Match"))
+	}
+	raw, _ := resp.Private.GetKey(context.Background(), freezeETagKey)
+	if got.Name.ValueString() != "Renamed" || got.Status.ValueString() != client.FreezeActive || decodeETag(raw) != `"v10"` {
+		t.Errorf("state %+v etag %s", got, raw)
+	}
+}
+
+// Someone else changed a field this update writes: don't overwrite it.
+func TestChangeFreezeUpdateRefusesToOverwriteAConcurrentEdit(t *testing.T) {
+	plan := planFreeze()
+	plan.Name = types.StringValue("Renamed")
+	edited := apiFreeze(client.FreezeUpcoming)
+	edited["name"] = "Someone else's name"
+	route := "PATCH " + freezePath
+	f, _, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
+		route:               preconditionFailed(),
+		"GET " + freezePath: withETag(`"v9"`, replyJSON(200, edited)),
+	}, plan, stateFreeze(client.FreezeUpcoming), `"v7"`)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Detail(), "name changed outside Terraform") {
+		t.Errorf("diags = %v", resp.Diagnostics)
+	}
+	if !slices.Equal(f.calls, []string{route, "GET " + freezePath}) {
+		t.Errorf("calls %v", f.calls)
+	}
+}
+
+// A second 412 is reported, not chased.
+func TestChangeFreezeUpdateDoesNotLoopOnStaleETags(t *testing.T) {
+	plan := planFreeze()
+	plan.Name = types.StringValue("Renamed")
+	route := "PATCH " + freezePath
+	f, _, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
+		route:               preconditionFailed(),
+		"GET " + freezePath: withETag(`"v9"`, replyJSON(200, apiFreeze(client.FreezeUpcoming))),
+	}, plan, stateFreeze(client.FreezeUpcoming), `"v7"`)
+	if !resp.Diagnostics.HasError() || strings.Contains(resp.Diagnostics[0].Detail(), "edited outside Terraform") {
+		t.Errorf("diags = %v", resp.Diagnostics)
+	}
+	if !slices.Equal(f.calls, []string{route, "GET " + freezePath, route}) {
+		t.Errorf("calls %v", f.calls)
+	}
+}
+
+// ends_at unknown at plan time that resolves to null can't be applied in
+// place (the PATCH can't clear it): say so rather than produce an
+// inconsistent result.
+func TestChangeFreezeUpdateRefusesAnEndsAtThatBecameNull(t *testing.T) {
+	plan := planFreeze()
+	plan.EndsAt = types.StringNull()
+	f, _, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){}, plan, stateFreeze(client.FreezeActive), `"v7"`)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Summary(), "ends_at") || len(f.calls) != 0 {
+		t.Errorf("diags %v calls %v", resp.Diagnostics, f.calls)
+	}
+}
+
+func runFreezeModifyPlan(t *testing.T, routes map[string]func(w http.ResponseWriter), plan, state changeFreezeModel, now time.Time) (*fakeAPI, resource.ModifyPlanResponse) {
+	t.Helper()
+	prev := freezeClock
+	freezeClock = func() time.Time { return now }
+	t.Cleanup(func() { freezeClock = prev })
+	f, r := newFreezeResource(t, routes)
+	s := resourceSchema(t, r)
+	p := testPlan(t, s, plan)
+	resp := resource.ModifyPlanResponse{Plan: p}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Plan: p, State: testState(t, s, state), Config: testConfig(t, s, plan),
+	}, &resp)
+	return f, resp
+}
+
+var (
+	beforeWindow = time.Date(2099, 12, 1, 0, 0, 0, 0, time.UTC)
+	duringWindow = time.Date(2099, 12, 25, 0, 0, 0, 0, time.UTC)
+	afterWindow  = time.Date(2099, 12, 30, 0, 0, 0, 0, time.UTC)
+)
+
+// nextWindow re-points an ended window's config at a later weekend.
+func nextWindow(m *changeFreezeModel) {
+	m.StartsAt, m.EndsAt = types.StringValue("2100-01-07T17:00:00Z"), types.StringValue("2100-01-10T08:00:00Z")
+}
+
+func TestChangeFreezeEditingAnEndedWindowReplacesIt(t *testing.T) {
+	plan := planFreeze()
+	nextWindow(&plan)
+	_, resp := runFreezeModifyPlan(t, nil, plan, stateFreeze(client.FreezeEnded), afterWindow)
+	want := path.Paths{path.Root("starts_at"), path.Root("ends_at")}
+	if resp.Diagnostics.HasError() || !reflect.DeepEqual(resp.RequiresReplace, want) {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+	}
+}
+
+// The last refresh said Active, but ends_at has passed since: it is ended.
+func TestChangeFreezeWindowPastItsEndCountsAsEnded(t *testing.T) {
+	plan := planFreeze()
+	nextWindow(&plan)
+	plan.Reason = types.StringValue("Next release")
+	_, resp := runFreezeModifyPlan(t, nil, plan, stateFreeze(client.FreezeActive), time.Date(2099, 12, 27, 8, 0, 0, 0, time.UTC))
+	if resp.Diagnostics.HasError() || !resp.RequiresReplace.Contains(path.Root("reason")) {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+	}
+}
+
+// Replacing an ended window whose config still starts in the past would end
+// at a create the API refuses: refuse it at plan time instead.
+func TestChangeFreezeReplacementStartingInThePastIsRefusedAtPlan(t *testing.T) {
+	plan := planFreeze()
+	plan.Reason = types.StringValue("Next release")
+	_, resp := runFreezeModifyPlan(t, nil, plan, stateFreeze(client.FreezeEnded), afterWindow)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Detail(), "omit it to freeze now") {
+		t.Errorf("diags = %v", resp.Diagnostics)
+	}
+}
+
+// A freeze-now window has no starts_at in config: its replacement starts now.
+func TestChangeFreezeReplacingAFreezeNowWindowIsAllowed(t *testing.T) {
+	plan := planFreeze()
+	plan.StartsAt, plan.EndsAt = types.StringNull(), types.StringNull()
+	plan.Reason = types.StringValue("Next incident")
+	state := stateFreeze(client.FreezeEnded)
+	state.EndsAt = types.StringNull()
+	_, resp := runFreezeModifyPlan(t, nil, plan, state, afterWindow)
+	if resp.Diagnostics.HasError() || !resp.RequiresReplace.Contains(path.Root("reason")) {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+	}
+}
+
+func TestChangeFreezeEditingAnActiveWindowUpdatesInPlace(t *testing.T) {
+	plan := planFreeze()
+	plan.Reason = types.StringValue("Next release")
+	_, resp := runFreezeModifyPlan(t, nil, plan, stateFreeze(client.FreezeActive), duringWindow)
+	if resp.Diagnostics.HasError() || len(resp.RequiresReplace) != 0 {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+	}
+}
+
+func TestChangeFreezeEndedWindowRespelledIsNoChange(t *testing.T) {
+	plan := planFreeze()
+	plan.StartsAt = types.StringValue("2099-12-24T17:00:00Z")
+	plan.EnvironmentKeys = freezeKeys("production", "staging")
+	plan.Name = types.StringValue("  Release weekend  ") // the API trims: padding is no change
+	plan.Reason = types.StringValue("Shipping v2\n")
+	_, resp := runFreezeModifyPlan(t, nil, plan, stateFreeze(client.FreezeEnded), afterWindow)
+	if resp.Diagnostics.HasError() || len(resp.RequiresReplace) != 0 {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+	}
+}
+
+// Switching project from key to id (or importing a window whose config names
+// it by id) is the same project: no replacement, which on an active window
+// would end the live freeze.
+func TestChangeFreezeSameProjectByIDIsNotAReplacement(t *testing.T) {
+	plan := planFreeze()
+	plan.Project = types.StringValue(webProjectID)
+	f, resp := runFreezeModifyPlan(t, map[string]func(w http.ResponseWriter){
+		"GET /projects/" + webProjectID: replyJSON(200, apiProject(webProjectID, "web")),
+	}, plan, stateFreeze(client.FreezeActive), duringWindow)
+	if resp.Diagnostics.HasError() || len(resp.RequiresReplace) != 0 || len(f.calls) != 1 {
+		t.Errorf("RequiresReplace = %v calls %v (%v)", resp.RequiresReplace, f.calls, resp.Diagnostics)
+	}
+}
+
+func TestChangeFreezeAnotherProjectIsAReplacement(t *testing.T) {
+	for name, reply := range map[string]func(w http.ResponseWriter){
+		"another project": replyJSON(200, apiProject(otherProjectID, "other")),
+		"no such project": replyStatus(404),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := planFreeze()
+			plan.Project = types.StringValue("other")
+			_, resp := runFreezeModifyPlan(t, map[string]func(w http.ResponseWriter){"GET /projects/other": reply},
+				plan, stateFreeze(client.FreezeUpcoming), beforeWindow)
+			if resp.Diagnostics.HasError() || !reflect.DeepEqual(resp.RequiresReplace, path.Paths{path.Root("project")}) {
+				t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestChangeFreezeOrgWideToProjectIsAReplacement(t *testing.T) {
+	state := stateFreeze(client.FreezeUpcoming)
+	state.Project = types.StringNull()
+	f, resp := runFreezeModifyPlan(t, nil, planFreeze(), state, beforeWindow)
+	if resp.Diagnostics.HasError() || !reflect.DeepEqual(resp.RequiresReplace, path.Paths{path.Root("project")}) || len(f.calls) != 0 {
+		t.Errorf("RequiresReplace = %v calls %v (%v)", resp.RequiresReplace, f.calls, resp.Diagnostics)
+	}
+}
+
+func TestChangeFreezeNameAndReasonLengths(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"at the limit", strings.Repeat("a", 200), true},
+		{"padding trims within the limit", "  " + strings.Repeat("a", 200) + "\n", true},
+		{"multi-byte characters count once", strings.Repeat("é", 200), true},
+		{"one over", strings.Repeat("a", 201), false},
+		{"astral characters count twice (UTF-16)", strings.Repeat("😀", 101), false},
+		{"blank", " \t ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp validator.StringResponse
+			trimmedLength{max: maxFreezeNameLength}.ValidateString(context.Background(), validator.StringRequest{
+				Path: path.Root("name"), ConfigValue: types.StringValue(tc.value),
+			}, &resp)
+			if resp.Diagnostics.HasError() == tc.ok {
+				t.Errorf("ok = %v, diags %v", tc.ok, resp.Diagnostics)
 			}
 		})
 	}

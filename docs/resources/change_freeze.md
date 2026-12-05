@@ -7,7 +7,8 @@ description: |-
   Omit starts_at to freeze now; ends_at may then be omitted too, for a freeze that lasts until it is destroyed. A scheduled window needs both. Times are RFC 3339; any offset is accepted and compared as an instant, so 2026-12-24T19:00:00+01:00 and the API's 2026-12-24T18:00:00Z are not a diff.
   Lifecycle: a window that has not started can be edited freely. Once it is active its start cannot move (the API's 400 is reported as is; terraform apply -replace ends it and creates a new one) and it cannot be ended by moving ends_at into the past: destroy it instead. A window that has ended is history and cannot be edited, so changing any argument of an ended window replaces it with a new one, which lets one resource be re-pointed at the next release weekend. status, enforcing and ended_at follow the clock and never cause a diff, so a window that ends by itself stays in state quietly.
   Destroying it deletes a window that has not started, ends an active one now, and drops an ended one from state, where the API keeps it as history.
-  Changing project replaces the window. A replacement whose starts_at has passed fails to create: the API only schedules windows in the future.
+  Changing project to another project replaces the window; naming the same project by id instead of key, or the other way round, does not. A replacement needs a starts_at in the future (or none, to freeze now): one that has passed is refused at plan time, before the current window is touched.
+  While change freezes are switched off for the organization the API hides every window, so a refresh drops them from state although they keep enforcing; destroying one still ends or deletes it.
   Import with the window's id.
 ---
 
@@ -21,7 +22,9 @@ Lifecycle: a window that has not started can be edited freely. Once it is active
 
 Destroying it deletes a window that has not started, ends an active one now, and drops an ended one from state, where the API keeps it as history.
 
-Changing `project` replaces the window. A replacement whose `starts_at` has passed fails to create: the API only schedules windows in the future.
+Changing `project` to another project replaces the window; naming the same project by id instead of key, or the other way round, does not. A replacement needs a `starts_at` in the future (or none, to freeze now): one that has passed is refused at plan time, before the current window is touched.
+
+While change freezes are switched off for the organization the API hides every window, so a refresh drops them from state although they keep enforcing; destroying one still ends or deletes it.
 
 Import with the window's id.
 
@@ -63,7 +66,7 @@ resource "featureflip_change_freeze" "incident" {
 - `all_environments` (Boolean) Cover every environment (of the project, or of the organization for an organization-wide window). Set this or `environment_keys`, not both.
 - `ends_at` (String) When the freeze ends (RFC 3339, with an offset), after `starts_at`. Required with `starts_at`. Omit, together with `starts_at`, for an open-ended freeze that lasts until it is destroyed. Removing it from a window that has one ends that window and starts a new open-ended one.
 - `environment_keys` (Set of String) Keys of the environments to freeze, 1 to 50. A project window resolves them within the project, and each must exist there; an organization-wide window matches every environment with that key, now or later. Set this or `all_environments = true`.
-- `project` (String) Project key or id for a project window. Omit for an organization-wide window, whose `environment_keys` match environments with those keys in every project. Changing it replaces the window.
+- `project` (String) Project key or id for a project window. Omit for an organization-wide window, whose `environment_keys` match environments with those keys in every project. Changing it to another project replaces the window; switching between the same project's key and id does not.
 - `scheduled_change_policy` (String) What happens to a scheduled flag change that comes due inside the window: `Hold` (the default) applies it once the window ends, `Fail` fails it.
 - `starts_at` (String) When the freeze starts (RFC 3339, with an offset). Must be in the future when the window is created or rescheduled. Omit to freeze now; the start the API records is then read back. Removing it later keeps the window's start.
 

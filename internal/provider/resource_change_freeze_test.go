@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
@@ -45,14 +46,18 @@ resource "featureflip_change_freeze" "scheduled" {
 `, name, startsAt, endsAt, policy)
 }
 
-const changeFreezeNow = `
+// changeFreezeNow is an open-ended freeze-now window; project is the
+// featureflip_project.test attribute naming it (key or id).
+func changeFreezeNow(project string) string {
+	return fmt.Sprintf(`
 resource "featureflip_change_freeze" "now" {
   name             = "Freeze now"
   reason           = "Acceptance test, open-ended"
-  project          = featureflip_project.test.key
+  project          = featureflip_project.test.%s
   environment_keys = [featureflip_environment.acc.key]
 }
-`
+`, project)
+}
 
 func testAccFreezeClient() (*client.Client, error) {
 	return client.New(os.Getenv("FEATUREFLIP_BASE_URL"), os.Getenv("FEATUREFLIP_TOKEN"), os.Getenv("FEATUREFLIP_ORGANIZATION"), "acctest")
@@ -160,7 +165,7 @@ func TestAccChangeFreeze_lifecycle(t *testing.T) {
 			},
 			{
 				// Freeze now, open-ended: starts_at is read back.
-				Config: base + changeFreezeScheduled("Release weekend (extended)", startsAt, laterEnd, "Fail") + changeFreezeNow,
+				Config: base + changeFreezeScheduled("Release weekend (extended)", startsAt, laterEnd, "Fail") + changeFreezeNow("key"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(now, "status", "Active"),
 					resource.TestCheckResourceAttr(now, "enforcing", "true"),
@@ -168,6 +173,19 @@ func TestAccChangeFreeze_lifecycle(t *testing.T) {
 					resource.TestCheckNoResourceAttr(now, "ends_at"),
 					resource.TestCheckResourceAttr(now, "scheduled_change_policy", "Hold"),
 					testAccCaptureID(now, &nowID),
+				),
+			},
+			{
+				// The same project by id instead of key: an in-place update, not a
+				// replacement that would end the live freeze.
+				Config: base + changeFreezeScheduled("Release weekend (extended)", startsAt, laterEnd, "Fail") + changeFreezeNow("id"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(now, plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair(now, "project", "featureflip_project.test", "id"),
+					resource.TestCheckResourceAttrPtr(now, "id", &nowID),
+					resource.TestCheckResourceAttr(now, "status", "Active"),
 				),
 			},
 			{
@@ -209,6 +227,26 @@ resource "featureflip_change_freeze" "all" {
 					// Given by id, read back by key: the id must stay in state.
 					resource.TestCheckResourceAttrPair(res, "project", "featureflip_project.test", "id"),
 				),
+			},
+			{
+				// Import reads the project back by key; the config names it by id.
+				ResourceName:            res,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"project"},
+			},
+			{
+				// The same import through an import block, planned against the
+				// config: the imported key and the configured id are the same
+				// project, so the plan adopts the id in place instead of replacing
+				// (ending) the live window.
+				ResourceName:       res,
+				ImportState:        true,
+				ImportStateKind:    resource.ImportBlockWithID,
+				ExpectNonEmptyPlan: true,
+				ImportPlanChecks: resource.ImportPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(res, plancheck.ResourceActionUpdate)},
+				},
 			},
 		},
 	})
