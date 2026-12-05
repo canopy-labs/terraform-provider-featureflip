@@ -764,7 +764,8 @@ func (bucketByValidator) ValidateString(_ context.Context, req validator.StringR
 
 // ValidateConfig rejects bucket_by on a rule with no percentage rollout: such a
 // rule never hashes and the server stores user_id, so any other value would
-// fail apply with "inconsistent result". Unknown values are skipped.
+// never stick and show a diff on every plan. Unknown values and wholly unknown
+// rules are skipped.
 func (r *flagEnvironmentResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var rules types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rules"), &rules)...)
