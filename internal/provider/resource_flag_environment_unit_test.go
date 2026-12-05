@@ -9,6 +9,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/defaults"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -251,17 +253,48 @@ func stateBucketBy(t *testing.T, m flagEnvModel) string {
 	return rules[0].BucketBy.ValueString()
 }
 
-// Without bucket_by in config the plan value is unknown: nothing is sent, no
-// rewrite happens, and state takes the server default, so there is no drift.
-func TestFlagEnvironmentRuleBucketByUnsetReadsServerDefault(t *testing.T) {
+// Without bucket_by in config the schema default user_id is planned, so a
+// rule already on user_id is not rewritten and state matches the server.
+func TestFlagEnvironmentRuleBucketByUnsetPlansDefault(t *testing.T) {
 	const env = "/projects/p/flags/f/environments/production"
 	api, c := newFakeAPI(t, bucketByRoutes("user_id"))
-	got := applyBucketBy(t, api, c, bucketByPlan("p", types.StringUnknown()))
+	got := applyBucketBy(t, api, c, bucketByPlan("p", types.StringValue("user_id")))
 	if slices.Contains(api.calls, "PUT "+env+"/rules/r1") {
-		t.Errorf("rule rewritten although bucket_by is unset and nothing else changed: %v", api.calls)
+		t.Errorf("rule rewritten although bucket_by is the default and nothing else changed: %v", api.calls)
 	}
 	if v := stateBucketBy(t, got); v != "user_id" {
-		t.Errorf("bucket_by = %q, want the server default user_id", v)
+		t.Errorf("bucket_by = %q, want user_id", v)
+	}
+}
+
+// Regression: rules are matched to server rules by position, so when a rule
+// that bucketed on account_id is removed and the next rule slides into its
+// slot, that rule's omitted bucket_by must be written back as user_id — not
+// left at (or inherited from) the removed rule's account_id.
+func TestFlagEnvironmentRuleBucketByResetsWhenRuleSlidesIntoSlot(t *testing.T) {
+	const env = "/projects/p/flags/f/environments/production"
+	api, c := newFakeAPI(t, bucketByRoutes("account_id"))
+	applyBucketBy(t, api, c, bucketByPlan("p", types.StringValue("user_id")))
+	body, ok := api.bodies["PUT "+env+"/rules/r1"]
+	if !ok {
+		t.Fatalf("rule not rewritten; server keeps account_id: %v", api.calls)
+	}
+	if !strings.Contains(body, `"bucketBy":"user_id"`) {
+		t.Errorf("update body = %s, want bucketBy user_id", body)
+	}
+}
+
+func TestFlagEnvironmentRuleBucketByHasDefault(t *testing.T) {
+	s := resourceSchema(t, &flagEnvironmentResource{})
+	rules := s.Attributes["rules"].(schema.ListNestedAttribute)
+	bb := rules.NestedObject.Attributes["bucket_by"].(schema.StringAttribute)
+	if bb.Default == nil {
+		t.Fatal("rules[*].bucket_by has no Default: an omitted value would inherit the prior rule at that index")
+	}
+	resp := &defaults.StringResponse{}
+	bb.Default.DefaultString(context.Background(), defaults.StringRequest{}, resp)
+	if resp.PlanValue.ValueString() != "user_id" {
+		t.Errorf("default = %q, want user_id", resp.PlanValue.ValueString())
 	}
 }
 
@@ -342,6 +375,10 @@ func TestFlagEnvironmentValidateConfigBucketByNeedsRollout(t *testing.T) {
 		"rollout rule with bucket_by":      {mk(types.Int64Value(50), types.StringValue("account_id")), false},
 		"unknown rollout":                  {mk(types.Int64Unknown(), types.StringValue("account_id")), false},
 		"unknown bucket_by":                {mk(types.Int64Null(), types.StringUnknown()), false},
+		// rules = [var.rule] during validate: the unknown element must be
+		// skipped, not fail ElementsAs, and the known rules still checked.
+		"wholly unknown rule":                  {withUnknownRule(mk(types.Int64Value(50), types.StringValue("account_id"))), false},
+		"wholly unknown rule beside a bad one": {withUnknownRule(mk(types.Int64Null(), types.StringValue("account_id"))), true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -357,6 +394,9 @@ func TestFlagEnvironmentValidateConfigBucketByNeedsRollout(t *testing.T) {
 func TestBucketByValidator(t *testing.T) {
 	for val, wantErr := range map[string]bool{
 		"user_id": false, "account_id": false, "userId": true, " user_id": true, "": true, strings.Repeat("a", 256): true,
+		strings.Repeat("a", 255): false,
+		// 255 UTF-16 units but 510 UTF-8 bytes: the server accepts it.
+		strings.Repeat("é", 255): false, strings.Repeat("é", 256): true,
 	} {
 		resp := validator.StringResponse{}
 		bucketByValidator{}.ValidateString(context.Background(),
@@ -381,4 +421,10 @@ func TestServerDefaultVariationID(t *testing.T) {
 	if got := serverDefaultVariationID(&client.Flag{Type: "Boolean"}); got != "" {
 		t.Errorf("no variations = %q, want empty", got)
 	}
+}
+
+func withUnknownRule(m flagEnvModel) flagEnvModel {
+	m.Rules = types.ListValueMust(types.ObjectType{AttrTypes: ruleAttrTypes()},
+		append([]attr.Value{types.ObjectUnknown(ruleAttrTypes())}, m.Rules.Elements()...))
+	return m
 }

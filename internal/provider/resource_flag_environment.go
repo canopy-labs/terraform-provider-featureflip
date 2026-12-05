@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -14,9 +15,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
 )
@@ -159,11 +162,17 @@ func (r *flagEnvironmentResource) Schema(_ context.Context, _ resource.SchemaReq
 						"bucket_by": schema.StringAttribute{
 							Optional: true,
 							Computed: true,
+							// A real default, not plain Optional+Computed: Terraform pairs list
+							// elements with prior state by index, so an omitted value would
+							// otherwise inherit (or, once unknown, let the server keep) whatever
+							// rule used to sit at that position — removing or reordering a rule
+							// would silently move another rule's bucketing onto it.
+							Default: stringdefault.StaticString("user_id"),
 							Description: "Context attribute a percentage rollout hashes on. Defaults to `user_id` (the server's name for the user id; " +
 								"`userId` is an alias the server stores as `user_id`, so write `user_id`). A context without this attribute skips the rule, " +
 								"even at 100%. Only meaningful with `rollout_percentage`: a rule without one never hashes and always reads back `user_id`. " +
-								"**Changing it re-buckets the rollout: users may switch variations.** Removing it from the config keeps the rule's current " +
-								"value rather than resetting it; set `user_id` to reset.",
+								"**Changing it re-buckets the rollout: users may switch variations.** Omitting it means `user_id`, so removing it from the " +
+								"config resets a rule that bucketed on another attribute.",
 							Validators: []validator.String{bucketByValidator{}},
 						},
 						"condition_groups": schema.ListNestedAttribute{
@@ -743,7 +752,8 @@ func (bucketByValidator) ValidateString(_ context.Context, req validator.StringR
 	}
 	val := req.ConfigValue.ValueString()
 	switch {
-	case strings.TrimSpace(val) != val || val == "" || len(val) > 255:
+	// The server's limit counts UTF-16 code units (.NET string length), not bytes.
+	case strings.TrimSpace(val) != val || val == "" || len(utf16.Encode([]rune(val))) > 255:
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid bucket_by",
 			"bucket_by must be a non-empty attribute name of at most 255 characters with no leading or trailing whitespace.")
 	case val == "userId":
@@ -761,12 +771,21 @@ func (r *flagEnvironmentResource) ValidateConfig(ctx context.Context, req resour
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
-	var rm []ruleModel
-	resp.Diagnostics.Append(rules.ElementsAs(ctx, &rm, false)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	for i, m := range rm {
+	// Per element, so a wholly unknown rule (e.g. rules = [var.rule] during
+	// validate) is skipped instead of failing ElementsAs into []ruleModel.
+	for i, e := range rules.Elements() {
+		if e.IsNull() || e.IsUnknown() {
+			continue
+		}
+		obj, ok := e.(types.Object)
+		if !ok {
+			continue
+		}
+		var m ruleModel
+		resp.Diagnostics.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 		if m.BucketBy.IsNull() || m.BucketBy.IsUnknown() || !m.RolloutPercentage.IsNull() || m.RolloutPercentage.IsUnknown() {
 			continue
 		}
