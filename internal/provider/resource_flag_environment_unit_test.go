@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
@@ -314,6 +315,42 @@ func TestFlagEnvironmentRuleBucketByCreateIsSent(t *testing.T) {
 	}
 	if v := stateBucketBy(t, got); v != "account_id" {
 		t.Errorf("bucket_by = %q", v)
+	}
+}
+
+func TestFlagEnvironmentValidateConfigBucketByNeedsRollout(t *testing.T) {
+	r := &flagEnvironmentResource{}
+	s := resourceSchema(t, r)
+	mk := func(rollout types.Int64, bucketBy types.String) flagEnvModel {
+		p := bucketByPlan("p", bucketBy)
+		p.Rules = types.ListValueMust(types.ObjectType{AttrTypes: ruleAttrTypes()}, []attr.Value{
+			types.ObjectValueMust(ruleAttrTypes(), map[string]attr.Value{
+				"id": types.StringNull(), "description": types.StringNull(), "variation": types.StringValue("true"),
+				"rollout_percentage": rollout, "segment": types.StringNull(),
+				"condition_groups": types.ListNull(types.ObjectType{AttrTypes: conditionGroupAttrTypes()}),
+				"bucket_by":        bucketBy,
+			})})
+		return p
+	}
+	cases := map[string]struct {
+		m       flagEnvModel
+		wantErr bool
+	}{
+		"fixed rule with bucket_by":        {mk(types.Int64Null(), types.StringValue("account_id")), true},
+		"fixed rule with explicit user_id": {mk(types.Int64Null(), types.StringValue("user_id")), false},
+		"fixed rule without bucket_by":     {mk(types.Int64Null(), types.StringNull()), false},
+		"rollout rule with bucket_by":      {mk(types.Int64Value(50), types.StringValue("account_id")), false},
+		"unknown rollout":                  {mk(types.Int64Unknown(), types.StringValue("account_id")), false},
+		"unknown bucket_by":                {mk(types.Int64Null(), types.StringUnknown()), false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			resp := resource.ValidateConfigResponse{}
+			r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: s, Raw: testPlan(t, s, tc.m).Raw}}, &resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Fatalf("error = %v, want %v: %v", resp.Diagnostics.HasError(), tc.wantErr, resp.Diagnostics)
+			}
+		})
 	}
 }
 

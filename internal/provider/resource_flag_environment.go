@@ -24,9 +24,10 @@ import (
 type flagEnvironmentResource struct{ resourceWithClient }
 
 var (
-	_ resource.Resource                = (*flagEnvironmentResource)(nil)
-	_ resource.ResourceWithConfigure   = (*flagEnvironmentResource)(nil)
-	_ resource.ResourceWithImportState = (*flagEnvironmentResource)(nil)
+	_ resource.Resource                   = (*flagEnvironmentResource)(nil)
+	_ resource.ResourceWithConfigure      = (*flagEnvironmentResource)(nil)
+	_ resource.ResourceWithImportState    = (*flagEnvironmentResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*flagEnvironmentResource)(nil)
 )
 
 func newFlagEnvironmentResource() resource.Resource { return &flagEnvironmentResource{} }
@@ -748,5 +749,32 @@ func (bucketByValidator) ValidateString(_ context.Context, req validator.StringR
 	case val == "userId":
 		resp.Diagnostics.AddAttributeError(req.Path, "Use user_id instead of userId",
 			"The API stores the alias userId as user_id, so it would read back changed. Write bucket_by = \"user_id\".")
+	}
+}
+
+// ValidateConfig rejects bucket_by on a rule with no percentage rollout: such a
+// rule never hashes and the server stores user_id, so any other value would
+// fail apply with "inconsistent result". Unknown values are skipped.
+func (r *flagEnvironmentResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var rules types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rules"), &rules)...)
+	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	var rm []ruleModel
+	resp.Diagnostics.Append(rules.ElementsAs(ctx, &rm, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for i, m := range rm {
+		if m.BucketBy.IsNull() || m.BucketBy.IsUnknown() || !m.RolloutPercentage.IsNull() || m.RolloutPercentage.IsUnknown() {
+			continue
+		}
+		if m.BucketBy.ValueString() == "user_id" {
+			continue
+		}
+		resp.Diagnostics.AddAttributeError(path.Root("rules").AtListIndex(i).AtName("bucket_by"),
+			"bucket_by only applies to percentage-rollout rules",
+			"This rule has no rollout_percentage, so it never hashes and the API always stores user_id. Set rollout_percentage or remove bucket_by.")
 	}
 }
