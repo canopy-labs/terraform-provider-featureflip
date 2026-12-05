@@ -253,11 +253,29 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 	if !plan.Name.Equal(state.Name) || !plan.Description.Equal(state.Description) || !plan.Enabled.Equal(state.Enabled) {
 		// The PUT answers with the trigger and its new ETag; no re-read needed.
 		var etag string
-		updated, err := r.client.UpdateFlagTrigger(ctx, project, flag, env, id, client.UpdateFlagTriggerRequest{
-			Name:        plan.Name.ValueString(),
-			Description: plan.Description.ValueStringPointer(),
-			Enabled:     plan.Enabled.ValueBool(),
-		}, client.IfMatch(storedETag(ctx, req.Private, privateETag)), client.CaptureETag(&etag))
+		var updated *client.FlagTrigger
+		put := func(ifMatch string) (err error) {
+			updated, err = r.client.UpdateFlagTrigger(ctx, project, flag, env, id, client.UpdateFlagTriggerRequest{
+				Name:        plan.Name.ValueString(),
+				Description: plan.Description.ValueStringPointer(),
+				Enabled:     plan.Enabled.ValueBool(),
+			}, client.IfMatch(ifMatch), client.CaptureETag(&etag))
+			return err
+		}
+		reread := func() (any, string, error) {
+			var etag string
+			t, err := r.client.GetFlagTrigger(ctx, project, flag, env, id, client.CaptureETag(&etag))
+			if err != nil {
+				return nil, "", err
+			}
+			m := state
+			r.applyTrigger(&m, t)
+			return m, etag, nil
+		}
+		ok, err := writeIfUnchanged(ctx, req, resp, "featureflip_flag_trigger", plan.Name.ValueString(), storedETag(ctx, req.Private, privateETag), put, reread)
+		if !ok {
+			return
+		}
 		if err != nil {
 			addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_flag_trigger %q failed", plan.Name.ValueString()),
 				"featureflip_flag_trigger", plan.Name.ValueString(), err)

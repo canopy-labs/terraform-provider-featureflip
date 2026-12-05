@@ -120,12 +120,7 @@ func (r *segmentResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	priorConds, ok := conditionsFromList(ctx, state.Conditions, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	var etag string
-	s, err := r.client.GetSegment(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
+	m, etag, err := r.read(ctx, state.ID.ValueString(), state, &resp.Diagnostics)
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -134,14 +129,32 @@ func (r *segmentResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_segment %q failed", state.ID.ValueString()), err.Error())
 		return
 	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
-	// Realign to the prior state's order — see reorderConditionsLike.
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+}
+
+// read is the segment as Read maps it, and its ETag. The API does not keep
+// condition order or a null description, so both are realigned to prior: the
+// state for Read, the plan after a write.
+func (r *segmentResource) read(ctx context.Context, key string, prior segmentModel, diags *diag.Diagnostics) (segmentModel, string, error) {
+	priorConds, ok := conditionsFromList(ctx, prior.Conditions, diags)
+	if !ok {
+		return segmentModel{}, "", errReported
+	}
+	var etag string
+	s, err := r.client.GetSegment(ctx, prior.Project.ValueString(), key, client.CaptureETag(&etag))
+	if err != nil {
+		return segmentModel{}, "", err
+	}
 	s.Conditions = reorderConditionsLike(priorConds, s.Conditions)
-	m := r.segmentToModel(ctx, state.Project.ValueString(), s, state.Conditions.IsNull(), &resp.Diagnostics)
-	if state.Description.IsNull() && s.Description != nil && *s.Description == "" {
+	m := r.segmentToModel(ctx, prior.Project.ValueString(), s, prior.Conditions.IsNull(), diags)
+	if prior.Description.IsNull() && s.Description != nil && *s.Description == "" {
 		m.Description = types.StringNull()
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+	return m, etag, nil
 }
 
 func (r *segmentResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -152,31 +165,41 @@ func (r *segmentResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	conds, ok := conditionsFromList(ctx, plan.Conditions, &resp.Diagnostics)
 	if !ok {
+		keepPriorState(req, resp)
 		return
 	}
-	err := r.client.UpdateSegment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.UpdateSegmentRequest{
-		Name:        plan.Name.ValueString(),
-		Description: plan.Description.ValueStringPointer(),
-		Conditions:  conds,
-	}, client.IfMatch(storedETag(ctx, req.Private, privateETag)))
-	if err != nil {
-		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_segment %q failed", plan.Key.ValueString()),
-			"featureflip_segment", plan.Key.ValueString(), err)
+	key := plan.Key.ValueString()
+	put := func(ifMatch string) error {
+		return r.client.UpdateSegment(ctx, plan.Project.ValueString(), key, client.UpdateSegmentRequest{
+			Name:        plan.Name.ValueString(),
+			Description: plan.Description.ValueStringPointer(),
+			Conditions:  conds,
+		}, client.IfMatch(ifMatch))
+	}
+	reread := func() (any, string, error) {
+		var state segmentModel
+		if resp.Diagnostics.Append(req.State.Get(ctx, &state)...); resp.Diagnostics.HasError() {
+			return nil, "", errReported
+		}
+		return r.read(ctx, key, state, &resp.Diagnostics)
+	}
+	ok, err := writeIfUnchanged(ctx, req, resp, "featureflip_segment", key, storedETag(ctx, req.Private, privateETag), put, reread)
+	if !ok {
 		return
 	}
-	var etag string
-	s, err := r.client.GetSegment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.CaptureETag(&etag))
 	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_segment %q after update failed", plan.Key.ValueString()), err.Error())
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_segment %q failed", key), "featureflip_segment", key, err)
+		return
+	}
+	// Realigned to the plan — see read.
+	m, etag, err := r.read(ctx, key, plan, &resp.Diagnostics)
+	if err != nil {
+		if err != errReported {
+			keepPlanAfterWrite(ctx, req, resp, fmt.Sprintf("Re-reading featureflip_segment %q after update failed", key), err, privateETag)
+		}
 		return
 	}
 	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
-	// Realign to the plan's order — see reorderConditionsLike.
-	s.Conditions = reorderConditionsLike(conds, s.Conditions)
-	m := r.segmentToModel(ctx, plan.Project.ValueString(), s, plan.Conditions.IsNull(), &resp.Diagnostics)
-	if plan.Description.IsNull() && s.Description != nil && *s.Description == "" {
-		m.Description = types.StringNull()
-	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 

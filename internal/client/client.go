@@ -155,8 +155,8 @@ func Idempotent() Option { return func(o *reqOpts) { o.idempotent = true } }
 // resource still has that ETag and answers 412 otherwise; on a GET, it answers
 // 412 unless that is still the current ETag. An empty etag sends no header.
 //
-// Only GETs and the PUTs of resources that return an ETag accept the header:
-// the API refuses it with 400 on any other write. A write carrying it is not
+// Only GETs, the PUTs of resources that return an ETag and the change-freeze
+// PATCH accept the header: the API refuses it with 400 on any other write. A write carrying it is not
 // retried after a failure that may have reached the API (see do).
 func IfMatch(etag string) Option { return func(o *reqOpts) { o.ifMatch = etag } }
 

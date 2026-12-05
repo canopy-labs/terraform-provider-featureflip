@@ -264,7 +264,7 @@ resource "featureflip_flag_environment" "second" {
 			{Config: twins(false, "false")},
 			{
 				Config:      twins(true, "true"),
-				ExpectError: regexp.MustCompile(`featureflip_flag_environment\s+".+/rollout-test/acctest"\s+changed\s+in\s+Featureflip\s+since\s+Terraform\s+last\s+read\s+it`),
+				ExpectError: regexp.MustCompile(`featureflip_flag_environment\s+".+/rollout-test/acctest"\s+changed\s+in\s+Featureflip\s+since\s+Terraform\s+last\s+read\s+it(.|\n)*Changed:\s+enabled`),
 			},
 		},
 	})

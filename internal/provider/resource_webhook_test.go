@@ -248,6 +248,44 @@ resource "featureflip_webhook_secret" "creation" {
 	})
 }
 
+// Retiring a featureflip_webhook_secret changes its webhook's ETag, and
+// Terraform runs that destroy before the webhook's update in the same apply.
+// The secrets aren't an attribute the webhook manages, so the update goes
+// through on a retry instead of failing as a conflicting change.
+func TestAccWebhookSecret_destroyWithWebhookUpdate(t *testing.T) {
+	name := acctest.RandomWithPrefix("tf-acc-hook")
+	webhook := func(suffix string) string {
+		return fmt.Sprintf(`
+resource "featureflip_webhook" "test" {
+  name = "%s%s"
+  url  = "https://example.com/featureflip"
+}
+`, name, suffix)
+	}
+	extra := `
+resource "featureflip_webhook_secret" "extra" {
+  webhook_id = featureflip_webhook.test.id
+}
+`
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: webhook("") + extra,
+				Check:  testAccWebhookActiveSecrets("featureflip_webhook.test", 2),
+			},
+			{
+				Config: webhook("-renamed"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("featureflip_webhook.test", "name", name+"-renamed"),
+					testAccWebhookActiveSecrets("featureflip_webhook.test", 1),
+				),
+			},
+		},
+	})
+}
+
 func TestAccWebhookEventTypesDataSource(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },

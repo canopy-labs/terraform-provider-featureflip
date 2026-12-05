@@ -141,8 +141,7 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var etag string
-	e, err := r.client.GetEnvironment(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
+	m, etag, err := r.read(ctx, state.Project.ValueString(), state.ID.ValueString())
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -152,7 +151,7 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
-	resp.Diagnostics.Append(resp.State.Set(ctx, environmentToModel(state.Project.ValueString(), e))...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
 func (r *environmentResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -162,28 +161,44 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	project, key := plan.Project.ValueString(), plan.Key.ValueString()
 	// The critical settings come from config, not the plan: an omitted one is
 	// carried in the plan from state, and resending it would count as setting it.
-	err := r.client.UpdateEnvironment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.UpdateEnvironmentRequest{
-		Name:                plan.Name.ValueString(),
-		Color:               plan.Color.ValueStringPointer(),
-		SortOrder:           plan.SortOrder.ValueInt64(),
-		RequireChangeReason: configuredBool(cfg.RequireChangeReason),
-		RequireConfirmation: configuredBool(cfg.RequireConfirmation),
-	}, client.IfMatch(storedETag(ctx, req.Private, privateETag)))
-	if err != nil {
-		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_environment %q failed", plan.Key.ValueString()),
-			"featureflip_environment", plan.Key.ValueString(), err)
+	put := func(ifMatch string) error {
+		return r.client.UpdateEnvironment(ctx, project, key, client.UpdateEnvironmentRequest{
+			Name:                plan.Name.ValueString(),
+			Color:               plan.Color.ValueStringPointer(),
+			SortOrder:           plan.SortOrder.ValueInt64(),
+			RequireChangeReason: configuredBool(cfg.RequireChangeReason),
+			RequireConfirmation: configuredBool(cfg.RequireConfirmation),
+		}, client.IfMatch(ifMatch))
+	}
+	reread := func() (any, string, error) { return r.read(ctx, project, key) }
+	ok, err := writeIfUnchanged(ctx, req, resp, "featureflip_environment", key, storedETag(ctx, req.Private, privateETag), put, reread)
+	if !ok {
 		return
 	}
-	var etag string
-	e, err := r.client.GetEnvironment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.CaptureETag(&etag))
 	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_environment %q after update failed", plan.Key.ValueString()), err.Error())
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_environment %q failed", key), "featureflip_environment", key, err)
+		return
+	}
+	m, etag, err := r.read(ctx, project, key)
+	if err != nil {
+		keepPlanAfterWrite(ctx, req, resp, fmt.Sprintf("Re-reading featureflip_environment %q after update failed", key), err, privateETag)
 		return
 	}
 	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
-	resp.Diagnostics.Append(resp.State.Set(ctx, environmentToModel(plan.Project.ValueString(), e))...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+}
+
+// read is the environment as Read maps it, and its ETag.
+func (r *environmentResource) read(ctx context.Context, project, key string) (environmentModel, string, error) {
+	var etag string
+	e, err := r.client.GetEnvironment(ctx, project, key, client.CaptureETag(&etag))
+	if err != nil {
+		return environmentModel{}, "", err
+	}
+	return environmentToModel(project, e), etag, nil
 }
 
 func (r *environmentResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
