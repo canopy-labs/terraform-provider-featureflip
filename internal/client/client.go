@@ -199,12 +199,19 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = err
+			if o.ifMatch != "" {
+				// The write may have landed: a retry would carry a stale If-Match.
+				return err
+			}
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
+			if o.ifMatch != "" {
+				return err
+			}
 			continue
 		}
 
@@ -224,7 +231,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			apiErr.Message = http.StatusText(resp.StatusCode)
 		}
 		lastErr = apiErr
-		if !retryable(resp.StatusCode) {
+		if !retryable(resp.StatusCode) || (o.ifMatch != "" && !retryableConditional(resp.StatusCode)) {
 			return apiErr
 		}
 	}
@@ -237,6 +244,14 @@ func retryable(status int) bool {
 		return true
 	}
 	return false
+}
+
+// retryableConditional is the subset of retryable statuses that prove a
+// conditional (If-Match) write was not applied, so it is safe to resend:
+// 429 and 503 are refusals, whereas a 502 may follow a write that landed,
+// and a resent If-Match would then fail on the write's own new ETag.
+func retryableConditional(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
 }
 
 const maxBackoff = 60 * time.Second
