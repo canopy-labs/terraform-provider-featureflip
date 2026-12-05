@@ -79,6 +79,36 @@ writes to environments that don't require one.
 Turning either one off needs a token with the Admin or Owner role, and a change reason.
 `require_confirmation` only affects the dashboard.
 
+## Changes made in Featureflip after the plan
+
+The provider won't silently overwrite a change made in Featureflip (in the dashboard, through the
+API, or by another tool) after the refresh a plan was made from. Each refresh records the version
+(ETag) of what it read, and the update sends it back. If the object changed in between, the API
+refuses the update and the apply fails before anything is written to that object:
+
+```text
+Error: featureflip_segment "beta-users" changed in Featureflip since Terraform last read it
+```
+
+Run `terraform plan` again to see the change, then apply. This covers updates to
+`featureflip_feature_flag`, `featureflip_flag_environment` (its configuration and, when `rules` is
+set, its targeting rules), `featureflip_environment`, `featureflip_segment`, `featureflip_webhook`
+and `featureflip_flag_trigger`. Updates to `featureflip_project` and `featureflip_sdk_key`, creates
+and deletes are not checked.
+
+Any change to the object counts, including ones nobody makes by hand: a running
+`featureflip_rollout_ramp` advancing its rule, a webhook delivery failing, a flag trigger firing.
+An earlier step of the same apply can count too: destroying a running rollout ramp edits its rule,
+and destroying a `featureflip_webhook_secret` changes its webhook. If an apply fails that way, plan
+and apply again.
+
+State written by an earlier provider version has no recorded version until its next refresh, so
+an apply with `-refresh=false` straight after upgrading updates without the check.
+
+An update that carries the check is not retried after a 502 or 504 response, or after the
+connection drops once the request was sent: the first attempt may have been applied, and a retry
+would then be refused. Run `terraform plan` to see whether it was.
+
 ## Upgrading to v0.4.0
 
 v0.4.0 adds three lifecycle attributes: `owner_email` and `permanent` on `featureflip_feature_flag`,

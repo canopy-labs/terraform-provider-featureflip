@@ -238,11 +238,13 @@ func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest
 		}
 	}
 
-	w, err := r.client.GetWebhook(ctx, created.ID)
+	var etag string
+	w, err := r.client.GetWebhook(ctx, created.ID, client.CaptureETag(&etag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_webhook %q after creation failed", name), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	applyWebhook(ctx, &plan, plan, w, &resp.Diagnostics)
 	// A new subscription has exactly one secret: the one this response returned.
 	if len(w.Secrets) == 1 {
@@ -257,7 +259,8 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	w, err := r.client.GetWebhook(ctx, state.ID.ValueString())
+	var etag string
+	w, err := r.client.GetWebhook(ctx, state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -266,6 +269,7 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_webhook %q failed", state.Name.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	prior := state
 	applyWebhook(ctx, &state, prior, w, &resp.Diagnostics)
 	// An imported webhook has no secret_id yet. Fill it only when there is a
@@ -289,15 +293,18 @@ func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.UpdateWebhook(ctx, id, body); err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_webhook %q failed", plan.Name.ValueString()), err.Error())
+	if err := r.client.UpdateWebhook(ctx, id, body, client.IfMatch(storedETag(ctx, req.Private, privateETag))); err != nil {
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_webhook %q failed", plan.Name.ValueString()),
+			"featureflip_webhook", plan.Name.ValueString(), err)
 		return
 	}
-	w, err := r.client.GetWebhook(ctx, id)
+	var etag string
+	w, err := r.client.GetWebhook(ctx, id, client.CaptureETag(&etag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_webhook %q after update failed", plan.Name.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	plan.ID = state.ID
 	plan.Secret = state.Secret
 	plan.SecretID = state.SecretID

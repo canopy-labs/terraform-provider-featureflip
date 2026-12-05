@@ -200,15 +200,17 @@ func (r *flagTriggerResource) Create(ctx context.Context, req resource.CreateReq
 	}
 
 	// Triggers are created enabled; enabled = false needs a second write.
+	var etag string
 	updated, err := r.client.UpdateFlagTrigger(ctx, project, flag, env, created.Trigger.ID, client.UpdateFlagTriggerRequest{
 		Name:        created.Trigger.Name,
 		Description: created.Trigger.Description,
 		Enabled:     wantEnabled,
-	})
+	}, client.CaptureETag(&etag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Disabling featureflip_flag_trigger %q after creating it failed", plan.Name.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	r.applyTrigger(&plan, updated)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
@@ -219,7 +221,9 @@ func (r *flagTriggerResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	t, err := r.client.GetFlagTrigger(ctx, state.Project.ValueString(), state.Flag.ValueString(), state.Environment.ValueString(), state.ID.ValueString())
+	var etag string
+	t, err := r.client.GetFlagTrigger(ctx, state.Project.ValueString(), state.Flag.ValueString(), state.Environment.ValueString(), state.ID.ValueString(),
+		client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -228,6 +232,7 @@ func (r *flagTriggerResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_flag_trigger %q failed", state.Name.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	r.applyTrigger(&state, t)
 	// state.URL and state.Secret deliberately untouched — they never come back from the API.
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
@@ -246,15 +251,19 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 	plan.URL, plan.Endpoint, plan.Secret, plan.SecretLastFour = state.URL, state.Endpoint, state.Secret, state.SecretLastFour
 	// A keepers-only change skips the PUT, which would write an audit row for nothing.
 	if !plan.Name.Equal(state.Name) || !plan.Description.Equal(state.Description) || !plan.Enabled.Equal(state.Enabled) {
+		// The PUT answers with the trigger and its new ETag; no re-read needed.
+		var etag string
 		updated, err := r.client.UpdateFlagTrigger(ctx, project, flag, env, id, client.UpdateFlagTriggerRequest{
 			Name:        plan.Name.ValueString(),
 			Description: plan.Description.ValueStringPointer(),
 			Enabled:     plan.Enabled.ValueBool(),
-		})
+		}, client.IfMatch(storedETag(ctx, req.Private, privateETag)), client.CaptureETag(&etag))
 		if err != nil {
-			resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_flag_trigger %q failed", plan.Name.ValueString()), err.Error())
+			addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_flag_trigger %q failed", plan.Name.ValueString()),
+				"featureflip_flag_trigger", plan.Name.ValueString(), err)
 			return
 		}
+		storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 		r.applyTrigger(&plan, updated)
 	}
 	if !rotate {
@@ -270,6 +279,9 @@ func (r *flagTriggerResource) Update(ctx context.Context, req resource.UpdateReq
 		resp.Diagnostics.AddError(fmt.Sprintf("Rotating featureflip_flag_trigger %q failed", plan.Name.ValueString()), err.Error())
 		return
 	}
+	// Rotation changes the trigger without returning its new ETag: drop the
+	// stored one rather than send it stale. The next refresh reads it again.
+	storeETag(ctx, resp.Private, privateETag, "", &resp.Diagnostics)
 	r.applySecret(&plan, rotated)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }

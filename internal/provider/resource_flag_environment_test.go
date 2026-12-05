@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -225,6 +226,45 @@ resource "featureflip_flag_environment" "prod" {
 				ImportStateId:           proj + "/rollout-test/acctest",
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"rules", "prerequisites"},
+			},
+		},
+	})
+}
+
+// Two writers of one flag-environment: both refresh the same ETag, the first
+// applies, and the second's PUT, still carrying the ETag from before that
+// change, is refused with 412 instead of silently overwriting it. (Managing one
+// object twice is a misconfiguration; it is just the simplest way to land a
+// change between a refresh and an apply.)
+func TestAccFlagEnvironment_changeSincePlanIsRefused(t *testing.T) {
+	proj := acctest.RandomWithPrefix("tf-acc-proj")
+	twins := func(firstEnabled bool, secondDefault string) string {
+		return testAccFlagEnvBase(proj) + fmt.Sprintf(`
+resource "featureflip_flag_environment" "first" {
+  project           = featureflip_project.test.key
+  flag              = featureflip_feature_flag.test.key
+  environment       = featureflip_environment.prod.key
+  enabled           = %t
+  default_variation = "false"
+}
+
+resource "featureflip_flag_environment" "second" {
+  project           = featureflip_project.test.key
+  flag              = featureflip_feature_flag.test.key
+  environment       = featureflip_environment.prod.key
+  enabled           = false
+  default_variation = %q
+  depends_on        = [featureflip_flag_environment.first]
+}`, firstEnabled, secondDefault)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: twins(false, "false")},
+			{
+				Config:      twins(true, "true"),
+				ExpectError: regexp.MustCompile(`featureflip_flag_environment\s+".+/rollout-test/acctest"\s+changed\s+in\s+Featureflip\s+since\s+Terraform\s+last\s+read\s+it`),
 			},
 		},
 	})

@@ -43,16 +43,16 @@ func (c *Client) CreateEnvironment(ctx context.Context, project string, req Crea
 	return &out, nil
 }
 
-func (c *Client) GetEnvironment(ctx context.Context, project, key string) (*Environment, error) {
+func (c *Client) GetEnvironment(ctx context.Context, project, key string, opts ...Option) (*Environment, error) {
 	var out Environment
-	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "environments", key), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "environments", key), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateEnvironment(ctx context.Context, project, key string, req UpdateEnvironmentRequest) error {
-	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "environments", key), nil, req, nil)
+func (c *Client) UpdateEnvironment(ctx context.Context, project, key string, req UpdateEnvironmentRequest, opts ...Option) error {
+	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "environments", key), nil, req, nil, opts...)
 }
 
 func (c *Client) DeleteEnvironment(ctx context.Context, project, key string) error {

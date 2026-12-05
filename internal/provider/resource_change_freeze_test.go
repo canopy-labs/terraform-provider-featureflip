@@ -70,7 +70,7 @@ func testAccFreezeEnded(id *string) resource.TestCheckFunc {
 		if err != nil {
 			return err
 		}
-		f, _, err := c.GetChangeFreeze(context.Background(), *id)
+		f, err := c.GetChangeFreeze(context.Background(), *id)
 		if err != nil {
 			return err
 		}
@@ -102,7 +102,7 @@ func testAccCheckChangeFreezeDestroyed(s *terraform.State) error {
 		if rs.Type != "featureflip_change_freeze" {
 			continue
 		}
-		f, _, err := c.GetChangeFreeze(context.Background(), rs.Primary.ID)
+		f, err := c.GetChangeFreeze(context.Background(), rs.Primary.ID)
 		if client.IsNotFound(err) {
 			continue
 		}

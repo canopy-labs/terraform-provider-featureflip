@@ -16,7 +16,7 @@ func TestConditionalPatchIsNotRetriedAfterAnAmbiguousFailure(t *testing.T) {
 			calls.Add(1)
 			w.WriteHeader(status)
 		}))
-		if _, _, err := c.UpdateChangeFreeze(context.Background(), "f1", `"v1"`, UpdateChangeFreezeRequest{}); err == nil {
+		if _, err := c.UpdateChangeFreeze(context.Background(), "f1", UpdateChangeFreezeRequest{}, IfMatch(`"v1"`)); err == nil {
 			t.Fatalf("%d: want an error", status)
 		}
 		if n := calls.Load(); n != 1 {
@@ -35,7 +35,7 @@ func TestConditionalPatchIsNotRetriedAfterATransportError(t *testing.T) {
 			conn.Close()
 		}
 	}))
-	if _, _, err := c.UpdateChangeFreeze(context.Background(), "f1", `"v1"`, UpdateChangeFreezeRequest{}); err == nil {
+	if _, err := c.UpdateChangeFreeze(context.Background(), "f1", UpdateChangeFreezeRequest{}, IfMatch(`"v1"`)); err == nil {
 		t.Fatal("want an error")
 	}
 	if n := calls.Load(); n != 1 {
@@ -58,7 +58,8 @@ func TestConditionalPatchRetriesARefusal(t *testing.T) {
 			w.Header().Set("ETag", `"v2"`)
 			_, _ = w.Write([]byte(`{"id":"f1"}`))
 		}))
-		_, etag, err := c.UpdateChangeFreeze(context.Background(), "f1", `"v1"`, UpdateChangeFreezeRequest{})
+		var etag string
+		_, err := c.UpdateChangeFreeze(context.Background(), "f1", UpdateChangeFreezeRequest{}, IfMatch(`"v1"`), CaptureETag(&etag))
 		if err != nil || etag != `"v2"` || calls.Load() != 2 {
 			t.Errorf("%d: err %v etag %q calls %d", status, err, etag, calls.Load())
 		}
@@ -75,7 +76,7 @@ func TestUnconditionalPatchStillRetries502(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"id":"f1"}`))
 	}))
-	if _, _, err := c.UpdateChangeFreeze(context.Background(), "f1", "", UpdateChangeFreezeRequest{}); err != nil || calls.Load() != 2 {
+	if _, err := c.UpdateChangeFreeze(context.Background(), "f1", UpdateChangeFreezeRequest{}); err != nil || calls.Load() != 2 {
 		t.Errorf("err %v calls %d", err, calls.Load())
 	}
 }

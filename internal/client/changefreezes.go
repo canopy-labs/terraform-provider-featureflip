@@ -73,26 +73,25 @@ func (c *Client) CreateChangeFreeze(ctx context.Context, req CreateChangeFreezeR
 	return &out, nil
 }
 
-// GetChangeFreeze also returns the window's ETag, for a later conditional update.
-func (c *Client) GetChangeFreeze(ctx context.Context, id string) (*ChangeFreeze, string, error) {
+// GetChangeFreeze reads a window; CaptureETag gets its ETag, for a later
+// conditional update.
+func (c *Client) GetChangeFreeze(ctx context.Context, id string, opts ...Option) (*ChangeFreeze, error) {
 	var out ChangeFreeze
-	var etag string
-	if err := c.do(ctx, http.MethodGet, c.orgPath("change-freezes", id), nil, nil, &out, captureETag(&etag)); err != nil {
-		return nil, "", err
+	if err := c.do(ctx, http.MethodGet, c.orgPath("change-freezes", id), nil, nil, &out, opts...); err != nil {
+		return nil, err
 	}
-	return &out, etag, nil
+	return &out, nil
 }
 
-// UpdateChangeFreeze PATCHes the window. A non-empty etag is sent as If-Match,
-// so a window edited since that read is refused with 412 instead of
-// overwritten. It returns the updated window and its new ETag.
-func (c *Client) UpdateChangeFreeze(ctx context.Context, id, etag string, req UpdateChangeFreezeRequest) (*ChangeFreeze, string, error) {
+// UpdateChangeFreeze PATCHes the window and returns it. With IfMatch, a window
+// edited since that read is refused with 412 instead of overwritten;
+// CaptureETag gets the updated window's ETag.
+func (c *Client) UpdateChangeFreeze(ctx context.Context, id string, req UpdateChangeFreezeRequest, opts ...Option) (*ChangeFreeze, error) {
 	var out ChangeFreeze
-	var newETag string
-	if err := c.do(ctx, http.MethodPatch, c.orgPath("change-freezes", id), nil, req, &out, ifMatch(etag), captureETag(&newETag)); err != nil {
-		return nil, "", err
+	if err := c.do(ctx, http.MethodPatch, c.orgPath("change-freezes", id), nil, req, &out, opts...); err != nil {
+		return nil, err
 	}
-	return &out, newETag, nil
+	return &out, nil
 }
 
 // DeleteChangeFreeze removes a window that has not started; a running or ended

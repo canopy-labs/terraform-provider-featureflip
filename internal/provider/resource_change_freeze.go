@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,10 +46,6 @@ const (
 	maxFreezeReasonLength = 1000
 	maxFreezeEnvironments = 50
 )
-
-// freezeETagKey is the private-state key holding the ETag of the last read,
-// sent as If-Match on the next PATCH.
-const freezeETagKey = "etag"
 
 // freezeClock is the time ModifyPlan judges "has this window ended?" against;
 // tests replace it.
@@ -511,19 +506,6 @@ func applyFreeze(m *changeFreezeModel, f *client.ChangeFreeze) {
 	m.EndedAt = types.StringPointerValue(f.EndedAt)
 }
 
-func encodeETag(etag string) []byte {
-	b, _ := json.Marshal(etag)
-	return b
-}
-
-func decodeETag(raw []byte) string {
-	var etag string
-	if len(raw) == 0 || json.Unmarshal(raw, &etag) != nil {
-		return ""
-	}
-	return etag
-}
-
 func timeWire(v types.String) (*string, error) {
 	if v.IsNull() || v.IsUnknown() {
 		return nil, nil
@@ -591,7 +573,8 @@ func (r *changeFreezeResource) Read(ctx context.Context, req resource.ReadReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	f, etag, err := r.client.GetChangeFreeze(ctx, state.ID.ValueString())
+	var etag string
+	f, err := r.client.GetChangeFreeze(ctx, state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		// Deleted, or hidden: with change freezes switched off for the
 		// organization every read 404s while the window still enforces. The
@@ -609,8 +592,9 @@ func (r *changeFreezeResource) Read(ctx context.Context, req resource.ReadReques
 	}
 	applyFreeze(&state, f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+	// The ETag of the last read is sent as If-Match on the next PATCH.
 	if etag != "" {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
+		storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	}
 }
 
@@ -685,12 +669,10 @@ func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRe
 	var etag string
 	if in.Empty() {
 		// Only a spelling changed (an offset, whitespace): nothing to write.
-		f, etag, err = r.client.GetChangeFreeze(ctx, id)
+		f, err = r.client.GetChangeFreeze(ctx, id, client.CaptureETag(&etag))
 	} else {
-		raw, d := req.Private.GetKey(ctx, freezeETagKey)
-		resp.Diagnostics.Append(d...)
-		f, etag, err = r.client.UpdateChangeFreeze(ctx, id, decodeETag(raw), in)
-		if isPreconditionFailed(err) {
+		f, err = r.client.UpdateChangeFreeze(ctx, id, in, client.IfMatch(storedETag(ctx, req.Private, privateETag)), client.CaptureETag(&etag))
+		if client.IsPreconditionFailed(err) {
 			var changed []string
 			f, etag, changed, err = r.retryStale(ctx, id, in, state)
 			if len(changed) > 0 {
@@ -709,13 +691,8 @@ func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRe
 	applyFreeze(&plan, f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 	if etag != "" {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
+		storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	}
-}
-
-func isPreconditionFailed(err error) bool {
-	var ae *client.APIError
-	return errors.As(err, &ae) && ae.StatusCode == http.StatusPreconditionFailed
 }
 
 // retryStale handles a 412 on the PATCH. The ETag covers the whole response,
@@ -726,14 +703,15 @@ func isPreconditionFailed(err error) bool {
 // writes nothing: that is the concurrent edit If-Match exists to catch, and
 // any of them would also come back in the response unplanned.
 func (r *changeFreezeResource) retryStale(ctx context.Context, id string, in client.UpdateChangeFreezeRequest, state changeFreezeModel) (*client.ChangeFreeze, string, []string, error) {
-	cur, etag, err := r.client.GetChangeFreeze(ctx, id)
+	var etag, newETag string
+	cur, err := r.client.GetChangeFreeze(ctx, id, client.CaptureETag(&etag))
 	if err != nil {
 		return nil, "", nil, err
 	}
 	if changed := argumentsChanged(state, cur); len(changed) > 0 {
 		return nil, "", changed, nil
 	}
-	f, newETag, err := r.client.UpdateChangeFreeze(ctx, id, etag, in)
+	f, err := r.client.UpdateChangeFreeze(ctx, id, in, client.IfMatch(etag), client.CaptureETag(&newETag))
 	return f, newETag, nil, err
 }
 
@@ -806,7 +784,7 @@ func (r *changeFreezeResource) Delete(ctx context.Context, req resource.DeleteRe
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		var f *client.ChangeFreeze
-		f, _, err = r.client.GetChangeFreeze(ctx, id)
+		f, err = r.client.GetChangeFreeze(ctx, id)
 		if client.IsNotFound(err) {
 			if err = r.endOrDeleteBlind(ctx, id); err == nil {
 				return

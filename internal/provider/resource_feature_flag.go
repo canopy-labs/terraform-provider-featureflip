@@ -406,7 +406,8 @@ func (r *featureFlagResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	f, err := r.client.GetFlag(ctx, state.Project.ValueString(), state.ID.ValueString())
+	var etag string
+	f, err := r.client.GetFlag(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -415,6 +416,7 @@ func (r *featureFlagResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_feature_flag %q failed", state.ID.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, flagToResourceModel(ctx, state.Project.ValueString(), f, state, &resp.Diagnostics))...)
 }
 
@@ -432,19 +434,37 @@ func (r *featureFlagResource) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	for _, step := range steps {
+	// The ETag from the last read must still be current when the first write
+	// lands. Only the flag PUT accepts If-Match, so it carries the check when
+	// it comes first. Otherwise (a restore first, or lifecycle-only changes,
+	// whose endpoints refuse If-Match) a conditional GET checks it before
+	// anything is written: after a restore the PUT's ETag would be our own
+	// write's, not the one the plan was made from.
+	etag := storedETag(ctx, req.Private, privateETag)
+	if etag != "" && len(steps) > 0 && steps[0] != stepPut {
+		if _, err := r.client.GetFlag(ctx, project, key, client.IfMatch(etag)); err != nil {
+			addWriteError(&resp.Diagnostics, fmt.Sprintf("Reading featureflip_feature_flag %q before updating it failed", key),
+				"featureflip_feature_flag", key, err)
+			return
+		}
+	}
+	for i, step := range steps {
 		var err error
 		attribute := ""
 		switch step {
 		case stepRestore:
 			err = r.client.RestoreFlag(ctx, project, key)
 		case stepPut:
+			var ifMatch string
+			if i == 0 {
+				ifMatch = etag
+			}
 			err = r.client.UpdateFlag(ctx, project, key, client.UpdateFlagRequest{
 				Name:              plan.Name.ValueString(),
 				Description:       plan.Description.ValueStringPointer(),
 				Tags:              r.tagsFromSet(ctx, plan.Tags, &resp.Diagnostics),
 				ClientSideVisible: plan.ClientSideVisible.ValueBool(),
-			})
+			}, client.IfMatch(ifMatch))
 		case stepClearPermanent:
 			attribute, err = "permanent", r.client.ClearFlagPermanent(ctx, project, key)
 		case stepSetPermanent:
@@ -469,16 +489,22 @@ func (r *featureFlagResource) Update(ctx context.Context, req resource.UpdateReq
 			err = r.client.ArchiveFlag(ctx, project, key)
 		}
 		if err != nil {
+			if client.IsPreconditionFailed(err) {
+				addWriteError(&resp.Diagnostics, "", "featureflip_feature_flag", key, err)
+				return
+			}
 			resp.Diagnostics.AddError(updateStepSummary(step, attribute, key), updateStepDetail(err, attribute))
 			return
 		}
 	}
 
-	f, err := r.client.GetFlag(ctx, project, key)
+	var newETag string
+	f, err := r.client.GetFlag(ctx, project, key, client.CaptureETag(&newETag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_feature_flag %q after update failed", key), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, newETag, &resp.Diagnostics)
 	m := flagToResourceModel(ctx, project, f, plan, &resp.Diagnostics)
 	// Unmanaged lifecycle attributes were planned from state. Keep that value
 	// even if the dashboard moved it since the plan, or Terraform reports an

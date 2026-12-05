@@ -234,20 +234,57 @@ func serverDefaultVariationID(f *client.Flag) string {
 	return ""
 }
 
+// flagEnvETags are the ETags of the two reads a flag-environment's state is
+// built from: its configuration (enabled, fallthrough, prerequisites) and, when
+// rules are managed, its targeting. "" is none.
+type flagEnvETags struct{ config, targeting string }
+
+func storedFlagEnvETags[T any, P providerData[T]](ctx context.Context, p P) flagEnvETags {
+	return flagEnvETags{config: storedETag(ctx, p, privateETag), targeting: storedETag(ctx, p, privateTargetingETag)}
+}
+
+func storeFlagEnvETags[T any, P providerData[T]](ctx context.Context, p P, etags flagEnvETags, diags *diag.Diagnostics) {
+	storeETag(ctx, p, privateETag, etags.config, diags)
+	storeETag(ctx, p, privateTargetingETag, etags.targeting, diags)
+}
+
 // apply converges the server to the plan and fills computed fields in *plan.
-// Shared by Create and Update.
-func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel, diags *diag.Diagnostics) {
+// Shared by Create and Update. prior holds the ETags of the last read (none on
+// Create); apply returns those of the state it leaves.
+//
+// Before anything is written it checks both prior ETags are still current, so
+// a change made since the plan fails with 412 instead of being overwritten:
+// the targeting ETag with a conditional GET (the rule writes take no targeting
+// ETag), then the configuration ETag on the configuration PUT, the first write.
+// The targeting check must come first, because the PUT and the toggle change
+// the targeting ETag too.
+func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel, prior flagEnvETags, diags *diag.Diagnostics) flagEnvETags {
+	var etags flagEnvETags
 	project, flag, env := plan.Project.ValueString(), plan.Flag.ValueString(), plan.Environment.ValueString()
+	addr := flagEnvID(project, flag, env)
+	rulesManaged := !plan.Rules.IsNull() && !plan.Rules.IsUnknown()
 
 	varIDByKey, varKeyByID, fallbackVarID, err := r.variationMaps(ctx, project, flag)
 	if err != nil {
 		diags.AddError(fmt.Sprintf("Reading flag %q for featureflip_flag_environment failed", flag), err.Error())
-		return
+		return etags
 	}
 	cfg, err := r.client.GetFlagEnvConfig(ctx, project, flag, env)
 	if err != nil {
 		diags.AddError(fmt.Sprintf("Reading flag environment config for %s/%s/%s failed", project, flag, env), err.Error())
-		return
+		return etags
+	}
+
+	// --- targeting precondition ---
+	// A stored targeting ETag means the configuration existed at the last
+	// read, so this GET can't 404 the way it can before the PUT below creates
+	// the configuration of an environment added after the flag.
+	var tc *client.TargetingConfig
+	if rulesManaged && prior.targeting != "" {
+		if tc, err = r.client.GetTargeting(ctx, project, flag, env, client.IfMatch(prior.targeting)); err != nil {
+			addWriteError(diags, fmt.Sprintf("Reading targeting rules for %s failed", addr), "featureflip_flag_environment", addr, err)
+			return etags
+		}
 	}
 
 	// --- fallthrough config PUT ---
@@ -260,7 +297,7 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		if !ok {
 			diags.AddAttributeError(path.Root("default_variation"), "Unknown variation key",
 				fmt.Sprintf("flag %q has no variation with key %q", flag, plan.DefaultVariation.ValueString()))
-			return
+			return etags
 		}
 		defaultVarID = id
 	}
@@ -276,7 +313,7 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		var pm []prereqModel
 		diags.Append(plan.Prerequisites.ElementsAs(ctx, &pm, false)...)
 		if diags.HasError() {
-			return
+			return etags
 		}
 		prereqs = make([]client.Prerequisite, 0, len(pm))
 		for _, p := range pm {
@@ -290,40 +327,42 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		DefaultVariationID: defaultVarID,
 		Strategy:           strategy,
 		Prerequisites:      prereqs,
-	}); err != nil {
-		diags.AddError(fmt.Sprintf("Updating flag environment config for %s/%s/%s failed", project, flag, env), err.Error())
-		return
+	}, client.IfMatch(prior.config)); err != nil {
+		addWriteError(diags, fmt.Sprintf("Updating flag environment config for %s/%s/%s failed", project, flag, env),
+			"featureflip_flag_environment", addr, err)
+		return etags
 	}
 
 	// --- toggle ---
 	if cfg.IsEnabled != plan.Enabled.ValueBool() {
 		if err := r.client.ToggleFlag(ctx, project, flag, env, plan.Enabled.ValueBool()); err != nil {
 			diags.AddError(fmt.Sprintf("Toggling flag %s/%s/%s failed", project, flag, env), err.Error())
-			return
+			return etags
 		}
 	}
 
 	// --- rules (authoritative when set) ---
-	if !plan.Rules.IsNull() && !plan.Rules.IsUnknown() {
+	if rulesManaged {
 		var rm []ruleModel
 		diags.Append(plan.Rules.ElementsAs(ctx, &rm, false)...)
 		if diags.HasError() {
-			return
+			return etags
 		}
 		segIDByKey := map[string]string{}
 		inputs := make([]client.RuleInput, len(rm))
 		for i, m := range rm {
 			in, ok := r.ruleInput(ctx, project, flag, m, varIDByKey, segIDByKey, diags)
 			if !ok {
-				return
+				return etags
 			}
 			inputs[i] = in
 		}
 
-		tc, err := r.client.GetTargeting(ctx, project, flag, env)
-		if err != nil {
-			diags.AddError(fmt.Sprintf("Reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
-			return
+		if tc == nil {
+			if tc, err = r.client.GetTargeting(ctx, project, flag, env); err != nil {
+				diags.AddError(fmt.Sprintf("Reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
+				return etags
+			}
 		}
 		server := tc.Rules
 
@@ -338,14 +377,14 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 				}
 				if err := r.client.UpdateRule(ctx, project, flag, env, server[i].ID, in); err != nil {
 					diags.AddError(fmt.Sprintf("Updating targeting rule %d for %s/%s/%s failed", i, project, flag, env), err.Error())
-					return
+					return etags
 				}
 				finalIDs = append(finalIDs, server[i].ID)
 			} else {
 				created, err := r.client.CreateRule(ctx, project, flag, env, in)
 				if err != nil {
 					diags.AddError(fmt.Sprintf("Creating targeting rule %d for %s/%s/%s failed", i, project, flag, env), err.Error())
-					return
+					return etags
 				}
 				finalIDs = append(finalIDs, created.ID)
 			}
@@ -353,13 +392,13 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		for i := len(inputs); i < len(server); i++ {
 			if err := r.client.DeleteRule(ctx, project, flag, env, server[i].ID); err != nil {
 				diags.AddError(fmt.Sprintf("Deleting surplus targeting rule for %s/%s/%s failed", project, flag, env), err.Error())
-				return
+				return etags
 			}
 		}
 		if len(finalIDs) > 1 {
 			if err := r.client.ReorderRules(ctx, project, flag, env, finalIDs); err != nil {
 				diags.AddError(fmt.Sprintf("Reordering targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
-				return
+				return etags
 			}
 		}
 
@@ -369,7 +408,7 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		after, err := r.client.GetTargeting(ctx, project, flag, env)
 		if err != nil {
 			diags.AddError(fmt.Sprintf("Re-reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
-			return
+			return etags
 		}
 		bucketByID := make(map[string]string, len(after.Rules))
 		for _, sr := range after.Rules {
@@ -387,12 +426,19 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 	}
 
 	// --- fill remaining computed fields from the server ---
-	cfg, err = r.client.GetFlagEnvConfig(ctx, project, flag, env)
+	// Re-read last, after every write, so the ETags kept are current.
+	if rulesManaged {
+		if _, err := r.client.GetTargeting(ctx, project, flag, env, client.CaptureETag(&etags.targeting)); err != nil {
+			diags.AddError(fmt.Sprintf("Re-reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
+			return etags
+		}
+	}
+	cfg, err = r.client.GetFlagEnvConfig(ctx, project, flag, env, client.CaptureETag(&etags.config))
 	if err != nil {
 		diags.AddError(fmt.Sprintf("Re-reading flag environment config for %s/%s/%s failed", project, flag, env), err.Error())
-		return
+		return etags
 	}
-	plan.ID = types.StringValue(flagEnvID(project, flag, env))
+	plan.ID = types.StringValue(addr)
 	if plan.DefaultVariation.IsNull() || plan.DefaultVariation.IsUnknown() {
 		plan.DefaultVariation = types.StringValue(varKeyByID[cfg.DefaultVariationID])
 	}
@@ -404,6 +450,7 @@ func (r *flagEnvironmentResource) apply(ctx context.Context, plan *flagEnvModel,
 		}
 	}
 	plan.Enabled = types.BoolValue(cfg.IsEnabled)
+	return etags
 }
 
 // ruleUnchanged reports whether the server rule already holds what in would
@@ -508,10 +555,11 @@ func (r *flagEnvironmentResource) Create(ctx context.Context, req resource.Creat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	etags := r.apply(ctx, &plan, flagEnvETags{}, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	storeFlagEnvETags(ctx, resp.Private, etags, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -521,10 +569,11 @@ func (r *flagEnvironmentResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	etags := r.apply(ctx, &plan, storedFlagEnvETags(ctx, req.Private), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	storeFlagEnvETags(ctx, resp.Private, etags, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -545,7 +594,8 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading flag %q for featureflip_flag_environment failed", flag), err.Error())
 		return
 	}
-	cfg, err := r.client.GetFlagEnvConfig(ctx, project, flag, env)
+	var etags flagEnvETags
+	cfg, err := r.client.GetFlagEnvConfig(ctx, project, flag, env, client.CaptureETag(&etags.config))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -595,7 +645,7 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 			}
 		}
 
-		tc, err := r.client.GetTargeting(ctx, project, flag, env)
+		tc, err := r.client.GetTargeting(ctx, project, flag, env, client.CaptureETag(&etags.targeting))
 		if err != nil {
 			resp.Diagnostics.AddError(fmt.Sprintf("Reading targeting rules for %s/%s/%s failed", project, flag, env), err.Error())
 			return
@@ -692,6 +742,8 @@ func (r *flagEnvironmentResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Unmanaged rules leave no targeting ETag, dropping any kept before.
+	storeFlagEnvETags(ctx, resp.Private, etags, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 

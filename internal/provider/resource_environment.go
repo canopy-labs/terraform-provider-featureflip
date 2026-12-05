@@ -141,7 +141,8 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	e, err := r.client.GetEnvironment(ctx, state.Project.ValueString(), state.ID.ValueString())
+	var etag string
+	e, err := r.client.GetEnvironment(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -150,6 +151,7 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_environment %q failed", state.Key.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, environmentToModel(state.Project.ValueString(), e))...)
 }
 
@@ -168,16 +170,19 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 		SortOrder:           plan.SortOrder.ValueInt64(),
 		RequireChangeReason: configuredBool(cfg.RequireChangeReason),
 		RequireConfirmation: configuredBool(cfg.RequireConfirmation),
-	})
+	}, client.IfMatch(storedETag(ctx, req.Private, privateETag)))
 	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_environment %q failed", plan.Key.ValueString()), err.Error())
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_environment %q failed", plan.Key.ValueString()),
+			"featureflip_environment", plan.Key.ValueString(), err)
 		return
 	}
-	e, err := r.client.GetEnvironment(ctx, plan.Project.ValueString(), plan.Key.ValueString())
+	var etag string
+	e, err := r.client.GetEnvironment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.CaptureETag(&etag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_environment %q after update failed", plan.Key.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, environmentToModel(plan.Project.ValueString(), e))...)
 }
 

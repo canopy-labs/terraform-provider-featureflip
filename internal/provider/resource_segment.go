@@ -124,7 +124,8 @@ func (r *segmentResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if !ok {
 		return
 	}
-	s, err := r.client.GetSegment(ctx, state.Project.ValueString(), state.ID.ValueString())
+	var etag string
+	s, err := r.client.GetSegment(ctx, state.Project.ValueString(), state.ID.ValueString(), client.CaptureETag(&etag))
 	if client.IsNotFound(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -133,6 +134,7 @@ func (r *segmentResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_segment %q failed", state.ID.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	// Realign to the prior state's order — see reorderConditionsLike.
 	s.Conditions = reorderConditionsLike(priorConds, s.Conditions)
 	m := r.segmentToModel(ctx, state.Project.ValueString(), s, state.Conditions.IsNull(), &resp.Diagnostics)
@@ -156,16 +158,19 @@ func (r *segmentResource) Update(ctx context.Context, req resource.UpdateRequest
 		Name:        plan.Name.ValueString(),
 		Description: plan.Description.ValueStringPointer(),
 		Conditions:  conds,
-	})
+	}, client.IfMatch(storedETag(ctx, req.Private, privateETag)))
 	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_segment %q failed", plan.Key.ValueString()), err.Error())
+		addWriteError(&resp.Diagnostics, fmt.Sprintf("Updating featureflip_segment %q failed", plan.Key.ValueString()),
+			"featureflip_segment", plan.Key.ValueString(), err)
 		return
 	}
-	s, err := r.client.GetSegment(ctx, plan.Project.ValueString(), plan.Key.ValueString())
+	var etag string
+	s, err := r.client.GetSegment(ctx, plan.Project.ValueString(), plan.Key.ValueString(), client.CaptureETag(&etag))
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Re-reading featureflip_segment %q after update failed", plan.Key.ValueString()), err.Error())
 		return
 	}
+	storeETag(ctx, resp.Private, privateETag, etag, &resp.Diagnostics)
 	// Realign to the plan's order — see reorderConditionsLike.
 	s.Conditions = reorderConditionsLike(conds, s.Conditions)
 	m := r.segmentToModel(ctx, plan.Project.ValueString(), s, plan.Conditions.IsNull(), &resp.Diagnostics)

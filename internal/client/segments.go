@@ -34,16 +34,16 @@ func (c *Client) CreateSegment(ctx context.Context, project string, req CreateSe
 	return &out, nil
 }
 
-func (c *Client) GetSegment(ctx context.Context, project, key string) (*Segment, error) {
+func (c *Client) GetSegment(ctx context.Context, project, key string, opts ...Option) (*Segment, error) {
 	var out Segment
-	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "segments", key), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.orgPath("projects", project, "segments", key), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateSegment(ctx context.Context, project, key string, req UpdateSegmentRequest) error {
-	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "segments", key), nil, req, nil)
+func (c *Client) UpdateSegment(ctx context.Context, project, key string, req UpdateSegmentRequest, opts ...Option) error {
+	return c.do(ctx, http.MethodPut, c.orgPath("projects", project, "segments", key), nil, req, nil, opts...)
 }
 
 func (c *Client) DeleteSegment(ctx context.Context, project, key string) error {

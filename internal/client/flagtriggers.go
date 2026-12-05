@@ -55,17 +55,17 @@ func (c *Client) CreateFlagTrigger(ctx context.Context, project, flag, env strin
 	return &out, nil
 }
 
-func (c *Client) GetFlagTrigger(ctx context.Context, project, flag, env, id string) (*FlagTrigger, error) {
+func (c *Client) GetFlagTrigger(ctx context.Context, project, flag, env, id string, opts ...Option) (*FlagTrigger, error) {
 	var out FlagTrigger
-	if err := c.do(ctx, http.MethodGet, c.flagTriggerPath(project, flag, env, id), nil, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, c.flagTriggerPath(project, flag, env, id), nil, nil, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) UpdateFlagTrigger(ctx context.Context, project, flag, env, id string, req UpdateFlagTriggerRequest) (*FlagTrigger, error) {
+func (c *Client) UpdateFlagTrigger(ctx context.Context, project, flag, env, id string, req UpdateFlagTriggerRequest, opts ...Option) (*FlagTrigger, error) {
 	var out FlagTrigger
-	if err := c.do(ctx, http.MethodPut, c.flagTriggerPath(project, flag, env, id), nil, req, &out); err != nil {
+	if err := c.do(ctx, http.MethodPut, c.flagTriggerPath(project, flag, env, id), nil, req, &out, opts...); err != nil {
 		return nil, err
 	}
 	return &out, nil
