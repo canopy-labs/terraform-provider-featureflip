@@ -34,3 +34,6 @@ services:
       # Rollout ramps have launched, but the fallback gate defaults to off; the
       # featureflip_rollout_ramp acceptance test needs it on.
       - Features__RolloutRamps=true
+      # Change freezes have launched too; the featureflip_change_freeze
+      # acceptance test needs the fallback gate on.
+      - Features__ChangeFreezes=true

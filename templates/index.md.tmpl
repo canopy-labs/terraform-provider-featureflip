@@ -1,12 +1,12 @@
 ---
 page_title: "Featureflip Provider"
 description: |-
-  Manage Featureflip projects, environments, feature flags, targeting rules, segments, SDK keys, webhooks, flag triggers, and rollout ramps as code.
+  Manage Featureflip projects, environments, feature flags, targeting rules, segments, SDK keys, webhooks, flag triggers, rollout ramps, and change freezes as code.
 ---
 
 # Featureflip Provider
 
-The Featureflip provider manages [Featureflip](https://featureflip.io) resources through the public Management API: projects, environments, feature flags (including variations and per-environment targeting), user segments, SDK keys, outbound webhook subscriptions, flag triggers that let a monitoring tool turn a flag on or off, and rollout ramps that raise a percentage rollout step by step.
+The Featureflip provider manages [Featureflip](https://featureflip.io) resources through the public Management API: projects, environments, feature flags (including variations and per-environment targeting), user segments, SDK keys, outbound webhook subscriptions, flag triggers that let a monitoring tool turn a flag on or off, rollout ramps that raise a percentage rollout step by step, and change freezes that stop flag changes in chosen environments for a window.
 
 ## Authentication
 

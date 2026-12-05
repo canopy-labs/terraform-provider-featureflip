@@ -1,0 +1,629 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/canopy-labs/terraform-provider-featureflip/internal/client"
+)
+
+type changeFreezeResource struct{ resourceWithClient }
+
+var (
+	_ resource.Resource                   = (*changeFreezeResource)(nil)
+	_ resource.ResourceWithConfigure      = (*changeFreezeResource)(nil)
+	_ resource.ResourceWithImportState    = (*changeFreezeResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*changeFreezeResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*changeFreezeResource)(nil)
+)
+
+func newChangeFreezeResource() resource.Resource { return &changeFreezeResource{} }
+
+// Limits the API enforces on a window.
+const (
+	maxFreezeNameLength   = 200
+	maxFreezeReasonLength = 1000
+	maxFreezeEnvironments = 50
+)
+
+// freezeETagKey is the private-state key holding the ETag of the last read,
+// sent as If-Match on the next PATCH.
+const freezeETagKey = "etag"
+
+// freezeClock is the time ModifyPlan judges "has this window ended?" against;
+// tests replace it.
+var freezeClock = time.Now
+
+var (
+	environmentKeyPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
+	notBlank              = regexp.MustCompile(`\S`)
+)
+
+type changeFreezeModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Reason                types.String `tfsdk:"reason"`
+	Project               types.String `tfsdk:"project"`
+	AllEnvironments       types.Bool   `tfsdk:"all_environments"`
+	EnvironmentKeys       types.Set    `tfsdk:"environment_keys"`
+	StartsAt              types.String `tfsdk:"starts_at"`
+	EndsAt                types.String `tfsdk:"ends_at"`
+	ScheduledChangePolicy types.String `tfsdk:"scheduled_change_policy"`
+	Status                types.String `tfsdk:"status"`
+	Enforcing             types.Bool   `tfsdk:"enforcing"`
+	EndedAt               types.String `tfsdk:"ended_at"`
+}
+
+func (r *changeFreezeResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_change_freeze"
+}
+
+// openEndedReplace replaces the window when ends_at is removed: the API keeps
+// an omitted end as it was, and only a window created to start now may be
+// open-ended, so the honest model is a new freeze-now window.
+func openEndedReplace() planmodifier.String {
+	return stringplanmodifier.RequiresReplaceIf(
+		func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+			resp.RequiresReplace = !req.StateValue.IsNull() && req.ConfigValue.IsNull()
+		},
+		"Removing ends_at ends this window and starts a new open-ended one now.",
+		"Removing `ends_at` ends this window and starts a new open-ended one now.",
+	)
+}
+
+func (r *changeFreezeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "A change freeze: a window during which flag changes in the environments it covers are refused " +
+			"(`422 change_frozen`) and scheduled changes due inside it are held or failed. Creating one needs an Admin " +
+			"token that is not restricted to projects, and the Business plan or above.\n\n" +
+			"Omit `starts_at` to freeze now; `ends_at` may then be omitted too, for a freeze that lasts until it is " +
+			"destroyed. A scheduled window needs both. Times are RFC 3339; any offset is accepted and compared as an " +
+			"instant, so `2026-12-24T19:00:00+01:00` and the API's `2026-12-24T18:00:00Z` are not a diff.\n\n" +
+			"Lifecycle: a window that has not started can be edited freely. Once it is active its start cannot move " +
+			"(the API's 400 is reported as is; `terraform apply -replace` ends it and creates a new one) and it cannot " +
+			"be ended by moving `ends_at` into the past: destroy it instead. A window that has ended is history and " +
+			"cannot be edited, so changing any argument of an ended window replaces it with a new one, which lets one " +
+			"resource be re-pointed at the next release weekend. `status`, `enforcing` and `ended_at` follow the clock " +
+			"and never cause a diff, so a window that ends by itself stays in state quietly.\n\n" +
+			"Destroying it deletes a window that has not started, ends an active one now, and drops an ended one from " +
+			"state, where the API keeps it as history.\n\n" +
+			"Changing `project` replaces the window. A replacement whose `starts_at` has passed fails to create: the API " +
+			"only schedules windows in the future.\n\n" +
+			"Import with the window's id.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:      true,
+				Description:   "The change freeze id.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"name": schema.StringAttribute{
+				Required:    true,
+				Description: fmt.Sprintf("Display name, up to %d characters.", maxFreezeNameLength),
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, maxFreezeNameLength),
+					stringvalidator.RegexMatches(notBlank, "must not be blank"),
+				},
+			},
+			"reason": schema.StringAttribute{
+				Required:    true,
+				Description: fmt.Sprintf("Why the freeze is in place, shown to anyone whose change it refuses. Up to %d characters.", maxFreezeReasonLength),
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, maxFreezeReasonLength),
+					stringvalidator.RegexMatches(notBlank, "must not be blank"),
+				},
+			},
+			"project": schema.StringAttribute{
+				Optional: true,
+				Description: "Project key or id for a project window. Omit for an organization-wide window, whose " +
+					"`environment_keys` match environments with those keys in every project. Changing it replaces the window.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
+			"all_environments": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Cover every environment (of the project, or of the organization for an organization-wide " +
+					"window). Set this or `environment_keys`, not both.",
+			},
+			"environment_keys": schema.SetAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Description: fmt.Sprintf("Keys of the environments to freeze, 1 to %d. A project window resolves them within "+
+					"the project, and each must exist there; an organization-wide window matches every environment with "+
+					"that key, now or later. Set this or `all_environments = true`.", maxFreezeEnvironments),
+				Validators: []validator.Set{
+					setvalidator.SizeBetween(1, maxFreezeEnvironments),
+					setvalidator.ValueStringsAre(
+						stringvalidator.LengthBetween(1, 100),
+						stringvalidator.RegexMatches(environmentKeyPattern, "must contain only lowercase letters, numbers and hyphens"),
+					),
+				},
+			},
+			"starts_at": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "When the freeze starts (RFC 3339, with an offset). Must be in the future when the window " +
+					"is created or rescheduled. Omit to freeze now; the start the API records is then read back. Removing " +
+					"it later keeps the window's start.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{rfc3339Validator{}},
+			},
+			"ends_at": schema.StringAttribute{
+				Optional: true,
+				Description: "When the freeze ends (RFC 3339, with an offset), after `starts_at`. Required with " +
+					"`starts_at`. Omit, together with `starts_at`, for an open-ended freeze that lasts until it is " +
+					"destroyed. Removing it from a window that has one ends that window and starts a new open-ended one.",
+				PlanModifiers: []planmodifier.String{openEndedReplace()},
+				Validators:    []validator.String{rfc3339Validator{}},
+			},
+			"scheduled_change_policy": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  stringdefault.StaticString("Hold"),
+				Description: "What happens to a scheduled flag change that comes due inside the window: `Hold` (the " +
+					"default) applies it once the window ends, `Fail` fails it.",
+				Validators: []validator.String{stringvalidator.OneOf("Hold", "Fail")},
+			},
+			"status": schema.StringAttribute{
+				Computed:    true,
+				Description: "`Upcoming`, `Active` or `Ended`, by the clock at the last refresh.",
+			},
+			"enforcing": schema.BoolAttribute{
+				Computed: true,
+				Description: "Whether the window is active and actually refusing changes. An active window does not " +
+					"enforce when the organization's plan no longer includes change freezes and it had not started enforcing before.",
+			},
+			"ended_at": schema.StringAttribute{
+				Computed:    true,
+				Description: "When the window was ended early (RFC 3339, UTC), for example from the app. Null while it runs, and for a window that ran to `ends_at`.",
+			},
+		},
+	}
+}
+
+func (r *changeFreezeResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg changeFreezeModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !cfg.AllEnvironments.IsUnknown() && !cfg.EnvironmentKeys.IsUnknown() {
+		all := cfg.AllEnvironments.ValueBool()
+		keys := !cfg.EnvironmentKeys.IsNull()
+		switch {
+		case all && keys:
+			resp.Diagnostics.AddAttributeError(path.Root("environment_keys"), "Set environment_keys or all_environments, not both",
+				"A freeze that covers every environment cannot also list environments.")
+		case !all && !keys:
+			resp.Diagnostics.AddAttributeError(path.Root("environment_keys"), "Choose the environments to freeze",
+				"Set environment_keys, or all_environments = true to freeze every environment.")
+		}
+	}
+	if cfg.StartsAt.IsUnknown() || cfg.EndsAt.IsUnknown() {
+		return
+	}
+	if !cfg.StartsAt.IsNull() && cfg.EndsAt.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("ends_at"), "A scheduled freeze needs ends_at",
+			"Only a freeze that starts now may be open-ended: set ends_at, or omit starts_at to freeze now.")
+		return
+	}
+	if cfg.StartsAt.IsNull() || cfg.EndsAt.IsNull() {
+		return
+	}
+	start, errS := parseExpiry(cfg.StartsAt.ValueString())
+	end, errE := parseExpiry(cfg.EndsAt.ValueString())
+	if errS == nil && errE == nil && !end.After(start) {
+		resp.Diagnostics.AddAttributeError(path.Root("ends_at"), "ends_at must be after starts_at",
+			fmt.Sprintf("The freeze would end (%s) before it starts (%s).", cfg.EndsAt.ValueString(), cfg.StartsAt.ValueString()))
+	}
+}
+
+// freezeHasEnded reports whether the window in state can no longer be edited:
+// the last read said so, it was ended early, or its end has passed since.
+func freezeHasEnded(m changeFreezeModel, now time.Time) bool {
+	if m.Status.ValueString() == client.FreezeEnded || (!m.EndedAt.IsNull() && !m.EndedAt.IsUnknown()) {
+		return true
+	}
+	if m.EndsAt.IsNull() || m.EndsAt.IsUnknown() {
+		return false
+	}
+	end, err := parseExpiry(m.EndsAt.ValueString())
+	return err == nil && !now.Before(end)
+}
+
+// ModifyPlan replaces a window that has ended when any argument changes: the
+// API refuses every edit to an ended window, which is history, and a new window
+// is what the changed config describes. Unknown values are not judged; if one
+// turns out to differ, the PATCH reports the API's refusal.
+func (r *changeFreezeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state changeFreezeModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !freezeHasEnded(state, freezeClock()) {
+		return
+	}
+	for _, p := range freezeChangedPaths(plan, state) {
+		resp.RequiresReplace = resp.RequiresReplace.Append(p)
+	}
+}
+
+// freezeChangedPaths lists the arguments whose known planned value differs
+// from state; times and environment keys are compared as the API stores them.
+func freezeChangedPaths(plan, state changeFreezeModel) []path.Path {
+	var changed []path.Path
+	differs := func(p, s attr.Value) bool { return !p.IsUnknown() && !p.Equal(s) }
+	if differs(plan.Name, state.Name) {
+		changed = append(changed, path.Root("name"))
+	}
+	if differs(plan.Reason, state.Reason) {
+		changed = append(changed, path.Root("reason"))
+	}
+	if differs(plan.AllEnvironments, state.AllEnvironments) {
+		changed = append(changed, path.Root("all_environments"))
+	}
+	if !plan.EnvironmentKeys.IsUnknown() && !sameKeys(plan.EnvironmentKeys, state.EnvironmentKeys) {
+		changed = append(changed, path.Root("environment_keys"))
+	}
+	if !plan.StartsAt.IsUnknown() && expiryChanged(plan.StartsAt, state.StartsAt) {
+		changed = append(changed, path.Root("starts_at"))
+	}
+	if !plan.EndsAt.IsUnknown() && expiryChanged(plan.EndsAt, state.EndsAt) {
+		changed = append(changed, path.Root("ends_at"))
+	}
+	if differs(plan.ScheduledChangePolicy, state.ScheduledChangePolicy) {
+		changed = append(changed, path.Root("scheduled_change_policy"))
+	}
+	return changed
+}
+
+// setStrings returns a known set's elements, sorted; nil for null, unknown,
+// or a set holding an unknown element.
+func setStrings(s types.Set) []string {
+	if s.IsNull() || s.IsUnknown() {
+		return nil
+	}
+	out := make([]string, 0, len(s.Elements()))
+	for _, e := range s.Elements() {
+		v, ok := e.(types.String)
+		if !ok || v.IsUnknown() || v.IsNull() {
+			return nil
+		}
+		out = append(out, v.ValueString())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// normalizeKeys is the key list as the API stores it: trimmed, lower-cased,
+// without duplicates, sorted.
+func normalizeKeys(keys []string) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, strings.ToLower(strings.TrimSpace(k)))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func sameKeys(a, b types.Set) bool {
+	if a.IsNull() || b.IsNull() {
+		return a.IsNull() == b.IsNull()
+	}
+	return slices.Equal(normalizeKeys(setStrings(a)), normalizeKeys(setStrings(b)))
+}
+
+// keysToModel turns the API's environment keys into state, keeping prior's
+// spelling when it names the same set. No keys (an all-environments window, or
+// a project window whose environments were all deleted) is null.
+func keysToModel(prior types.Set, f *client.ChangeFreeze) types.Set {
+	if f.AllEnvironments || len(f.EnvironmentKeys) == 0 {
+		return types.SetNull(types.StringType)
+	}
+	if !prior.IsNull() && !prior.IsUnknown() && slices.Equal(normalizeKeys(setStrings(prior)), normalizeKeys(f.EnvironmentKeys)) {
+		return prior
+	}
+	elems := make([]attr.Value, len(f.EnvironmentKeys))
+	for i, k := range f.EnvironmentKeys {
+		elems[i] = types.StringValue(k)
+	}
+	return types.SetValueMust(types.StringType, elems)
+}
+
+// trimmedToModel keeps prior when the API's value is just prior trimmed (it
+// trims names and reasons), so surrounding whitespace is not a diff.
+func trimmedToModel(prior types.String, server string) types.String {
+	if !prior.IsNull() && !prior.IsUnknown() && strings.TrimSpace(prior.ValueString()) == server {
+		return prior
+	}
+	return types.StringValue(server)
+}
+
+// freezeProjectToModel keeps prior when it names the window's project: by its key,
+// or by an id (the API answers with the key; a window never changes project).
+func freezeProjectToModel(prior types.String, server *string) types.String {
+	if server == nil {
+		return types.StringNull()
+	}
+	if !prior.IsNull() && !prior.IsUnknown() && (prior.ValueString() == *server || uuid.Validate(prior.ValueString()) == nil) {
+		return prior
+	}
+	return types.StringValue(*server)
+}
+
+// applyFreeze copies what the API reports into m, keeping m's spelling of any
+// value the API stores in another form.
+func applyFreeze(m *changeFreezeModel, f *client.ChangeFreeze) {
+	m.ID = types.StringValue(f.ID)
+	m.Name = trimmedToModel(m.Name, f.Name)
+	m.Reason = trimmedToModel(m.Reason, f.Reason)
+	m.Project = freezeProjectToModel(m.Project, f.Project)
+	m.AllEnvironments = types.BoolValue(f.AllEnvironments)
+	m.EnvironmentKeys = keysToModel(m.EnvironmentKeys, f)
+	m.StartsAt = expiryToModel(m.StartsAt, &f.StartsAt)
+	m.EndsAt = expiryToModel(m.EndsAt, f.EndsAt)
+	m.ScheduledChangePolicy = types.StringValue(f.ScheduledChangePolicy)
+	m.Status = types.StringValue(f.Status)
+	m.Enforcing = types.BoolValue(f.Enforcing)
+	m.EndedAt = types.StringPointerValue(f.EndedAt)
+}
+
+func encodeETag(etag string) []byte {
+	b, _ := json.Marshal(etag)
+	return b
+}
+
+func decodeETag(raw []byte) string {
+	var etag string
+	if len(raw) == 0 || json.Unmarshal(raw, &etag) != nil {
+		return ""
+	}
+	return etag
+}
+
+func timeWire(v types.String) (*string, error) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, nil
+	}
+	s, err := expiryWireValue(v)
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (r *changeFreezeResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan changeFreezeModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	in := client.CreateChangeFreezeRequest{
+		Name:                  plan.Name.ValueString(),
+		Reason:                plan.Reason.ValueString(),
+		Project:               plan.Project.ValueStringPointer(),
+		AllEnvironments:       plan.AllEnvironments.ValueBoolPointer(),
+		EnvironmentKeys:       setStrings(plan.EnvironmentKeys),
+		ScheduledChangePolicy: plan.ScheduledChangePolicy.ValueStringPointer(),
+	}
+	var err error
+	if in.StartsAt, err = timeWire(plan.StartsAt); err == nil {
+		in.EndsAt, err = timeWire(plan.EndsAt)
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid featureflip_change_freeze time", err.Error())
+		return
+	}
+	f, err := r.client.CreateChangeFreeze(ctx, in)
+	if err != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Creating featureflip_change_freeze %q failed", plan.Name.ValueString()), err.Error()+freezeGateHint(err))
+		return
+	}
+	// The create response is the whole window. Its ETag comes with the next
+	// read, which every plan makes before an update.
+	applyFreeze(&plan, f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+// freezeGateHint explains the refusals a correct create can still get.
+func freezeGateHint(err error) string {
+	switch {
+	case client.HasCode(err, "PLAN_FEATURE_UNAVAILABLE"):
+		return "\n\nChange freezes need the Business plan or above."
+	case client.IsNotFound(err):
+		return "\n\nIf the project exists, change freezes may not be enabled for this organization yet."
+	}
+	var ae *client.APIError
+	if errors.As(err, &ae) && ae.StatusCode == http.StatusForbidden {
+		return "\n\nManaging change freezes needs an Admin token that is not restricted to specific projects."
+	}
+	return ""
+}
+
+func (r *changeFreezeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state changeFreezeModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	f, etag, err := r.client.GetChangeFreeze(ctx, state.ID.ValueString())
+	if client.IsNotFound(err) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_change_freeze %q failed", state.ID.ValueString()), err.Error())
+		return
+	}
+	applyFreeze(&state, f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+	if etag != "" {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
+	}
+}
+
+// freezePatch is the PATCH for what changed between state and plan; a field
+// the API already holds is left out, so an active window's start is never
+// re-sent and an unchanged window gets no write at all.
+func freezePatch(plan, state changeFreezeModel) (client.UpdateChangeFreezeRequest, error) {
+	var in client.UpdateChangeFreezeRequest
+	if !plan.Name.Equal(state.Name) {
+		in.Name = plan.Name.ValueStringPointer()
+	}
+	if !plan.Reason.Equal(state.Reason) {
+		in.Reason = plan.Reason.ValueStringPointer()
+	}
+	if !plan.AllEnvironments.Equal(state.AllEnvironments) || !sameKeys(plan.EnvironmentKeys, state.EnvironmentKeys) {
+		in.AllEnvironments = plan.AllEnvironments.ValueBoolPointer()
+		if !plan.AllEnvironments.ValueBool() {
+			in.EnvironmentKeys = setStrings(plan.EnvironmentKeys)
+		}
+	}
+	var err error
+	if !plan.StartsAt.IsUnknown() && !plan.StartsAt.IsNull() && expiryChanged(plan.StartsAt, state.StartsAt) {
+		if in.StartsAt, err = timeWire(plan.StartsAt); err != nil {
+			return in, err
+		}
+	}
+	// A removed ends_at replaces the window (openEndedReplace): the PATCH can't clear it.
+	if !plan.EndsAt.IsNull() && expiryChanged(plan.EndsAt, state.EndsAt) {
+		if in.EndsAt, err = timeWire(plan.EndsAt); err != nil {
+			return in, err
+		}
+	}
+	if !plan.ScheduledChangePolicy.Equal(state.ScheduledChangePolicy) {
+		in.ScheduledChangePolicy = plan.ScheduledChangePolicy.ValueStringPointer()
+	}
+	return in, nil
+}
+
+func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state changeFreezeModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	id := state.ID.ValueString()
+	plan.ID = state.ID
+	in, err := freezePatch(plan, state)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid featureflip_change_freeze time", err.Error())
+		return
+	}
+
+	var f *client.ChangeFreeze
+	var etag string
+	if in.Empty() {
+		// Only a spelling changed (an offset, whitespace): nothing to write.
+		f, etag, err = r.client.GetChangeFreeze(ctx, id)
+	} else {
+		raw, d := req.Private.GetKey(ctx, freezeETagKey)
+		resp.Diagnostics.Append(d...)
+		f, etag, err = r.client.UpdateChangeFreeze(ctx, id, decodeETag(raw), in)
+	}
+	if err != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_change_freeze %q failed", id), err.Error()+freezeUpdateHint(err, in, state))
+		return
+	}
+	applyFreeze(&plan, f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	if etag != "" {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
+	}
+}
+
+// freezeUpdateHint says what to do about a refused edit. The API's own message
+// comes first, verbatim.
+func freezeUpdateHint(err error, in client.UpdateChangeFreezeRequest, state changeFreezeModel) string {
+	var ae *client.APIError
+	if !errors.As(err, &ae) {
+		return ""
+	}
+	switch {
+	case ae.StatusCode == http.StatusPreconditionFailed:
+		return "\n\nThe change freeze was edited outside Terraform since it was last read. Run terraform plan to see " +
+			"its current settings, then apply again."
+	case ae.StatusCode == http.StatusBadRequest && in.StartsAt != nil &&
+		(state.Status.ValueString() == client.FreezeActive || strings.Contains(ae.Message, "start of an active")):
+		return "\n\nThe window is already active, so its start cannot move. To end it now and create a new window with " +
+			"this start, run terraform apply -replace on this resource."
+	case ae.StatusCode == http.StatusBadRequest && strings.Contains(ae.Message, "ended change freeze cannot be edited"):
+		return "\n\nThe window has ended. Run terraform apply again: a refreshed plan replaces an ended window with a new one."
+	}
+	return freezeGateHint(err)
+}
+
+// Delete removes the window the only way its status allows: DELETE before it
+// starts, POST …/end while it is active, and nothing once it has ended (the API
+// keeps ended windows as history). The status can move on between the read and
+// the write (a window starts, or ends by itself), which the API answers with a
+// 400, so a refused write is retried from a fresh read.
+func (r *changeFreezeResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state changeFreezeModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	id := state.ID.ValueString()
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		var f *client.ChangeFreeze
+		f, _, err = r.client.GetChangeFreeze(ctx, id)
+		if client.IsNotFound(err) {
+			return
+		}
+		if err != nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_change_freeze %q before destroy failed", id), err.Error())
+			return
+		}
+		switch f.Status {
+		case client.FreezeEnded:
+			return
+		case client.FreezeUpcoming:
+			err = r.client.DeleteChangeFreeze(ctx, id)
+		case client.FreezeActive:
+			_, err = r.client.EndChangeFreeze(ctx, id)
+		default:
+			resp.Diagnostics.AddError(fmt.Sprintf("Destroying featureflip_change_freeze %q failed", id),
+				fmt.Sprintf("The API reported an unknown status %q.", f.Status))
+			return
+		}
+		if err == nil || client.IsNotFound(err) {
+			return
+		}
+		var ae *client.APIError
+		if !errors.As(err, &ae) || ae.StatusCode != http.StatusBadRequest {
+			break
+		}
+	}
+	resp.Diagnostics.AddError(fmt.Sprintf("Destroying featureflip_change_freeze %q failed", id), err.Error()+freezeGateHint(err))
+}
+
+func (r *changeFreezeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}

@@ -126,13 +126,24 @@ func HasCode(err error, code string) bool {
 	return false
 }
 
-type reqOpts struct{ idempotent bool }
+type reqOpts struct {
+	idempotent bool
+	ifMatch    string
+	etag       *string
+}
 
 type Option func(*reqOpts)
 
 // Idempotent marks a request as a create POST: a stable Idempotency-Key
 // header is generated once and reused across retries.
 func Idempotent() Option { return func(o *reqOpts) { o.idempotent = true } }
+
+// ifMatch sends If-Match: the write applies only while the resource still has
+// that ETag (412 precondition_failed otherwise). Empty sends no header.
+func ifMatch(etag string) Option { return func(o *reqOpts) { o.ifMatch = etag } }
+
+// captureETag stores a successful response's ETag header (empty when absent) in dst.
+func captureETag(dst *string) Option { return func(o *reqOpts) { o.etag = dst } }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, in, out any, opts ...Option) error {
 	var o reqOpts
@@ -178,6 +189,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if idemKey != "" {
 			req.Header.Set("Idempotency-Key", idemKey)
 		}
+		if o.ifMatch != "" {
+			req.Header.Set("If-Match", o.ifMatch)
+		}
 		if c.ChangeReason != "" && method != http.MethodGet {
 			req.Header.Set("X-Intent-Reason", encodeChangeReason(c.ChangeReason))
 		}
@@ -195,6 +209,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if o.etag != nil {
+				*o.etag = resp.Header.Get("ETag")
+			}
 			if out != nil && len(body) > 0 {
 				return json.Unmarshal(body, out)
 			}
