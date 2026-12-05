@@ -548,3 +548,38 @@ func TestProjectDefaultFlagLifetimeDecodes(t *testing.T) {
 		t.Errorf("defaultFlagLifetimeDays = %v", p.DefaultFlagLifetimeDays)
 	}
 }
+
+func TestFlagPolicyWireShape(t *testing.T) {
+	var raw string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		raw = r.Method + " " + r.URL.Path + " " + string(b)
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"separator":"Hyphen","prefixes":["a-"],"pattern":null,"requireDescription":true,"requireOwner":false,"requireExpiry":false,"requireTags":false,"allowedTags":null}`))
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := New(srv.URL, "ffs_t", "acme", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.GetFlagPolicy(context.Background(), "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw != "GET /api/v1/orgs/acme/projects/web/flag-policy " || got.Separator != "Hyphen" || got.Prefixes[0] != "a-" ||
+		got.Pattern != nil || !got.RequireDescription || got.AllowedTags != nil {
+		t.Errorf("get: %s -> %+v", raw, got)
+	}
+	// The cleared policy is every rule off, with no field omitted: PUT replaces the whole policy.
+	if err := c.SetFlagPolicy(context.Background(), "web", ClearedFlagPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	want := `PUT /api/v1/orgs/acme/projects/web/flag-policy {"separator":"Any","prefixes":[],"pattern":null,"patternExample":null,"patternHelp":null,"requireDescription":false,"requireOwner":false,"requireExpiry":false,"requireTags":false,"allowedTags":null}`
+	if raw != want {
+		t.Errorf("clear: %s", raw)
+	}
+}

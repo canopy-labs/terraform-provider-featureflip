@@ -140,6 +140,7 @@ func (p *featureflipProvider) Resources(_ context.Context) []func() resource.Res
 		newWebhookSecretResource,
 		newFlagTriggerResource,
 		newRolloutRampResource,
+		newProjectFlagPolicyResource,
 	}
 }
 
