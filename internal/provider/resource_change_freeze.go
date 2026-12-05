@@ -113,7 +113,7 @@ func openEndedReplace() planmodifier.String {
 func (r *changeFreezeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "A change freeze: a window during which flag changes in the environments it covers are refused " +
-			"(`422 change_frozen`) and scheduled changes due inside it are held or failed. Creating one needs an Admin " +
+			"(`423 change_frozen`) and scheduled changes due inside it are held or failed. Creating one needs an Admin " +
 			"token that is not restricted to projects, and the Business plan or above.\n\n" +
 			"Omit `starts_at` to freeze now; `ends_at` may then be omitted too, for a freeze that lasts until it is " +
 			"destroyed. A scheduled window needs both. Times are RFC 3339; any offset is accepted and compared as an " +

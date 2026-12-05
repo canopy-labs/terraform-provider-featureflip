@@ -3,7 +3,7 @@
 page_title: "featureflip_change_freeze Resource - featureflip"
 subcategory: ""
 description: |-
-  A change freeze: a window during which flag changes in the environments it covers are refused (422 change_frozen) and scheduled changes due inside it are held or failed. Creating one needs an Admin token that is not restricted to projects, and the Business plan or above.
+  A change freeze: a window during which flag changes in the environments it covers are refused (423 change_frozen) and scheduled changes due inside it are held or failed. Creating one needs an Admin token that is not restricted to projects, and the Business plan or above.
   Omit starts_at to freeze now; ends_at may then be omitted too, for a freeze that lasts until it is destroyed. A scheduled window needs both. Times are RFC 3339; any offset is accepted and compared as an instant, so 2026-12-24T19:00:00+01:00 and the API's 2026-12-24T18:00:00Z are not a diff.
   Lifecycle: a window that has not started can be edited freely. Once it is active its start cannot move (the API's 400 is reported as is; terraform apply -replace ends it and creates a new one) and it cannot be ended by moving ends_at into the past: destroy it instead. A window that has ended is history and cannot be edited, so changing any argument of an ended window replaces it with a new one, which lets one resource be re-pointed at the next release weekend. status, enforcing and ended_at follow the clock and never cause a diff, so a window that ends by itself stays in state quietly.
   Destroying it deletes a window that has not started, ends an active one now, and drops an ended one from state, where the API keeps it as history.
@@ -14,7 +14,7 @@ description: |-
 
 # featureflip_change_freeze (Resource)
 
-A change freeze: a window during which flag changes in the environments it covers are refused (`422 change_frozen`) and scheduled changes due inside it are held or failed. Creating one needs an Admin token that is not restricted to projects, and the Business plan or above.
+A change freeze: a window during which flag changes in the environments it covers are refused (`423 change_frozen`) and scheduled changes due inside it are held or failed. Creating one needs an Admin token that is not restricted to projects, and the Business plan or above.
 
 Omit `starts_at` to freeze now; `ends_at` may then be omitted too, for a freeze that lasts until it is destroyed. A scheduled window needs both. Times are RFC 3339; any offset is accepted and compared as an instant, so `2026-12-24T19:00:00+01:00` and the API's `2026-12-24T18:00:00Z` are not a diff.
 
