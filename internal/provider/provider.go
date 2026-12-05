@@ -141,6 +141,7 @@ func (p *featureflipProvider) Resources(_ context.Context) []func() resource.Res
 		newFlagTriggerResource,
 		newRolloutRampResource,
 		newProjectFlagPolicyResource,
+		newChangeFreezeResource,
 	}
 }
 

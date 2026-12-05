@@ -1,6 +1,6 @@
 # Terraform Provider for Featureflip
 
-Manage [Featureflip](https://featureflip.io) projects, environments, feature flags, targeting rules, segments, SDK keys, webhooks, flag triggers, and rollout ramps as code.
+Manage [Featureflip](https://featureflip.io) projects, environments, feature flags, targeting rules, segments, SDK keys, webhooks, flag triggers, rollout ramps, and change freezes as code.
 
 ## Usage
 

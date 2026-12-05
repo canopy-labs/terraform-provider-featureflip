@@ -61,18 +61,20 @@ func testConfig(t *testing.T, s schema.Schema, m any) tfsdk.Config {
 
 // fakeAPI answers "METHOD /path-suffix" routes; anything else is a test failure.
 type fakeAPI struct {
-	t      *testing.T
-	routes map[string]func(w http.ResponseWriter)
-	calls  []string
-	bodies map[string]string // last request body per route
+	t       *testing.T
+	routes  map[string]func(w http.ResponseWriter)
+	calls   []string
+	bodies  map[string]string      // last request body per route
+	headers map[string]http.Header // last request headers per route
 }
 
 func newFakeAPI(t *testing.T, routes map[string]func(w http.ResponseWriter)) (*fakeAPI, *client.Client) {
 	t.Helper()
-	f := &fakeAPI{t: t, routes: routes, bodies: map[string]string{}}
+	f := &fakeAPI{t: t, routes: routes, bodies: map[string]string{}, headers: map[string]http.Header{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		route := r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v1/orgs/acme")
 		f.calls = append(f.calls, route)
+		f.headers[route] = r.Header.Clone()
 		if b, err := io.ReadAll(r.Body); err == nil && len(b) > 0 {
 			f.bodies[route] = string(b)
 		}
