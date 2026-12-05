@@ -94,6 +94,9 @@ resource "featureflip_flag_environment" "prod" {
 					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.1.condition_groups.0.conditions.#", "2"),
 					resource.TestCheckNoResourceAttr("featureflip_flag_environment.prod", "rules.2.description"),
 					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.2.rollout_percentage", "10"),
+					// Unset bucket_by reads back the server default, fixed rules included.
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.bucket_by", "user_id"),
+					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.1.bucket_by", "user_id"),
 				),
 			},
 			{
@@ -126,6 +129,34 @@ resource "featureflip_flag_environment" "prod" {
 					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.#", "1"),
 					resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.description", "germany 50% rollout"),
 				),
+			},
+			{
+				// bucket_by re-buckets the rollout; setting it is an in-place update.
+				Config: testAccFlagEnvBase(proj) + `
+resource "featureflip_flag_environment" "prod" {
+  project           = featureflip_project.test.key
+  flag              = featureflip_feature_flag.test.key
+  environment       = featureflip_environment.prod.key
+  enabled           = false
+  default_variation = "false"
+  rules = [
+    {
+      description        = "germany 50% rollout"
+      variation          = "true"
+      rollout_percentage = 50
+      bucket_by          = "account_id"
+      condition_groups = [
+        {
+          operator = "And"
+          conditions = [
+            { attribute = "country", operator = "Equals", values = ["DE"] },
+          ]
+        },
+      ]
+    },
+  ]
+}`,
+				Check: resource.TestCheckResourceAttr("featureflip_flag_environment.prod", "rules.0.bucket_by", "account_id"),
 			},
 			{
 				ResourceName:            "featureflip_flag_environment.prod",
