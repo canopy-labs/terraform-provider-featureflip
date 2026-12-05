@@ -176,3 +176,33 @@ func TestFlagPolicyCreateSurfacesAPIErrors(t *testing.T) {
 }
 
 var clientPolicyAllOff = client.FlagPolicy{Separator: "Any", Prefixes: []string{}}
+
+func TestFlagPolicyValidateConfigPatternCompanions(t *testing.T) {
+	str, null, unk := types.StringValue, types.StringNull(), types.StringUnknown()
+	cases := []struct {
+		name              string
+		pattern, ex, help types.String
+		wantErrs          int
+	}{
+		{"none", null, null, null, 0},
+		{"full", str("a-.*"), str("a-x"), str("help"), 0},
+		{"example without pattern", null, str("a-x"), null, 1},
+		{"help without pattern", null, null, str("h"), 1},
+		{"pattern without companions", str("a-.*"), null, null, 2},
+		{"unknown pattern skipped", unk, str("a-x"), null, 0},
+		{"unknown example skipped", str("a"), unk, str("h"), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &projectFlagPolicyResource{}
+			s := resourceSchema(t, r)
+			m := planPolicy()
+			m.Pattern, m.PatternExample, m.PatternHelp = tc.pattern, tc.ex, tc.help
+			resp := resource.ValidateConfigResponse{}
+			r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: testConfig(t, s, m)}, &resp)
+			if got := resp.Diagnostics.ErrorsCount(); got != tc.wantErrs {
+				t.Errorf("errors = %d, want %d: %v", got, tc.wantErrs, resp.Diagnostics)
+			}
+		})
+	}
+}

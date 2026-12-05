@@ -25,9 +25,10 @@ import (
 type projectFlagPolicyResource struct{ resourceWithClient }
 
 var (
-	_ resource.Resource                = (*projectFlagPolicyResource)(nil)
-	_ resource.ResourceWithConfigure   = (*projectFlagPolicyResource)(nil)
-	_ resource.ResourceWithImportState = (*projectFlagPolicyResource)(nil)
+	_ resource.Resource                   = (*projectFlagPolicyResource)(nil)
+	_ resource.ResourceWithConfigure      = (*projectFlagPolicyResource)(nil)
+	_ resource.ResourceWithImportState    = (*projectFlagPolicyResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*projectFlagPolicyResource)(nil)
 )
 
 func newProjectFlagPolicyResource() resource.Resource { return &projectFlagPolicyResource{} }
@@ -283,4 +284,34 @@ func (r *projectFlagPolicyResource) Delete(ctx context.Context, req resource.Del
 func (r *projectFlagPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// ValidateConfig rejects pattern companions without a pattern (the server drops
+// them, which would read back as drift) and a pattern without both companions
+// (the server refuses it). Unknown values are skipped. Prefixes and pattern are
+// not mutually exclusive on the server, so they are not checked against each other.
+func (r *projectFlagPolicyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg projectFlagPolicyModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || cfg.Pattern.IsUnknown() {
+		return
+	}
+	hasPattern := !cfg.Pattern.IsNull() && cfg.Pattern.ValueString() != ""
+	for _, c := range []struct {
+		name string
+		v    types.String
+	}{{"pattern_example", cfg.PatternExample}, {"pattern_help", cfg.PatternHelp}} {
+		if c.v.IsUnknown() {
+			continue
+		}
+		set := !c.v.IsNull() && c.v.ValueString() != ""
+		if set && !hasPattern {
+			resp.Diagnostics.AddAttributeError(path.Root(c.name), "Missing pattern",
+				c.name+" only applies with pattern; the API discards it otherwise. Set pattern, or remove "+c.name+".")
+		}
+		if !set && hasPattern {
+			resp.Diagnostics.AddAttributeError(path.Root(c.name), "Missing "+c.name,
+				"A key pattern needs both pattern_example (a key that passes) and pattern_help (a short description).")
+		}
+	}
 }
