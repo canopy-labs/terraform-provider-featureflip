@@ -558,7 +558,11 @@ func TestChangeFreezeDestroyEndsAHiddenWindow(t *testing.T) {
 		{"really gone", replyStatus(404), replyStatus(404),
 			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath}, false},
 		{"already ended", refused, refused,
-			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath}, false},
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath, "POST " + freezePath + "/end"}, false},
+		// End refused (not started), then it started, so delete is refused too:
+		// end it once more.
+		{"started between end and delete", sequence(refused, replyJSON(200, apiFreeze(client.FreezeEnded))), refused,
+			[]string{"GET " + freezePath, "POST " + freezePath + "/end", "DELETE " + freezePath, "POST " + freezePath + "/end"}, false},
 		{"forbidden", replyJSON(403, map[string]any{"error": "forbidden", "message": "no"}), nil,
 			[]string{"GET " + freezePath, "POST " + freezePath + "/end"}, true},
 	}
@@ -810,5 +814,106 @@ func TestChangeFreezeNameAndReasonLengths(t *testing.T) {
 				t.Errorf("ok = %v, diags %v", tc.ok, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// A concurrent edit to an argument this update doesn't write is still the
+// conflict If-Match exists to catch: the retry would overwrite nothing, but
+// the response would carry their reason, unplanned.
+func TestChangeFreezeUpdateRefusesAConcurrentEditToAnotherArgument(t *testing.T) {
+	plan := planFreeze()
+	plan.Name = types.StringValue("Renamed")
+	edited := apiFreeze(client.FreezeUpcoming)
+	edited["reason"] = "Someone else's reason"
+	route := "PATCH " + freezePath
+	f, _, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){
+		route:               preconditionFailed(),
+		"GET " + freezePath: withETag(`"v9"`, replyJSON(200, edited)),
+	}, plan, stateFreeze(client.FreezeUpcoming), `"v7"`)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics[0].Detail(), "reason changed outside Terraform") {
+		t.Errorf("diags = %v", resp.Diagnostics)
+	}
+	if !slices.Equal(f.calls, []string{route, "GET " + freezePath}) {
+		t.Errorf("calls %v", f.calls)
+	}
+}
+
+// Once the window exists, Create calls nothing more: a failed project lookup
+// would taint a live freeze, and the next apply would end it to replace it.
+func TestChangeFreezeCreateKeepsTheProjectAsGiven(t *testing.T) {
+	plan := planFreeze()
+	plan.Project = types.StringValue(webProjectID)
+	f, got, resp := runFreezeCreate(t, map[string]func(w http.ResponseWriter){
+		"POST /change-freezes": replyJSON(201, apiFreeze(client.FreezeUpcoming)),
+	}, plan)
+	if resp.Diagnostics.HasError() || got.Project.ValueString() != webProjectID || len(f.calls) != 1 {
+		t.Errorf("project %v calls %v (%v)", got.Project, f.calls, resp.Diagnostics)
+	}
+}
+
+// Likewise Update: the PATCH succeeded, so no project lookup can fail it.
+func TestChangeFreezeUpdateKeepsTheProjectAsPlanned(t *testing.T) {
+	plan, state := planFreeze(), stateFreeze(client.FreezeUpcoming)
+	plan.Project, state.Project = types.StringValue(webProjectID), types.StringValue(webProjectID)
+	plan.Name = types.StringValue("Renamed")
+	renamed := apiFreeze(client.FreezeUpcoming)
+	renamed["name"] = "Renamed"
+	route := "PATCH " + freezePath
+	f, got, resp := runFreezeUpdate(t, map[string]func(w http.ResponseWriter){route: replyJSON(200, renamed)}, plan, state, `"v7"`)
+	if resp.Diagnostics.HasError() || got.Project.ValueString() != webProjectID || !slices.Equal(f.calls, []string{route}) {
+		t.Errorf("project %v calls %v (%v)", got.Project, f.calls, resp.Diagnostics)
+	}
+}
+
+// The refused apply writes nothing, so state stays as it was: not the plan,
+// which would record ends_at null and the rename as applied.
+func TestChangeFreezeUpdateEndsAtThatBecameNullKeepsPriorState(t *testing.T) {
+	plan, state := planFreeze(), stateFreeze(client.FreezeActive)
+	plan.EndsAt, plan.Name = types.StringNull(), types.StringValue("Renamed")
+	_, got, resp := runFreezeUpdateState(t, plan, state)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want the refusal")
+	}
+	if !reflect.DeepEqual(got, state) {
+		t.Errorf("state after the refusal =\n%+v\nwant the prior\n%+v", got, state)
+	}
+}
+
+// runFreezeUpdateState is runFreezeUpdate for a refused apply: it reads back
+// the response state whatever the diagnostics, as the framework stores it.
+func runFreezeUpdateState(t *testing.T, plan, state changeFreezeModel) (*fakeAPI, changeFreezeModel, resource.UpdateResponse) {
+	t.Helper()
+	f, r := newFreezeResource(t, map[string]func(w http.ResponseWriter){})
+	s := resourceSchema(t, r)
+	req := resource.UpdateRequest{Plan: testPlan(t, s, plan), Config: testConfig(t, s, plan), State: testState(t, s, state)}
+	initPrivate(&req.Private)
+	// The framework starts the response from the planned state.
+	resp := resource.UpdateResponse{State: testState(t, s, plan)}
+	initPrivate(&resp.Private)
+	r.Update(context.Background(), req, &resp)
+	var got changeFreezeModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	return f, got, resp
+}
+
+// Without a client nothing can be resolved: a different spelling of project
+// must not default to replacing (ending) the window.
+func TestChangeFreezeUnresolvableProjectDoesNotReplace(t *testing.T) {
+	prev := freezeClock
+	freezeClock = func() time.Time { return duringWindow }
+	t.Cleanup(func() { freezeClock = prev })
+	r := &changeFreezeResource{}
+	s := resourceSchema(t, r)
+	plan := planFreeze()
+	plan.Project = types.StringValue(webProjectID)
+	p := testPlan(t, s, plan)
+	resp := resource.ModifyPlanResponse{Plan: p}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Plan: p, State: testState(t, s, stateFreeze(client.FreezeActive)), Config: testConfig(t, s, plan),
+	}, &resp)
+	if resp.Diagnostics.HasError() || len(resp.RequiresReplace) != 0 {
+		t.Errorf("RequiresReplace = %v (%v)", resp.RequiresReplace, resp.Diagnostics)
 	}
 }

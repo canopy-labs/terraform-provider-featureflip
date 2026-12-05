@@ -331,7 +331,8 @@ func (r *changeFreezeResource) otherProject(ctx context.Context, plan, state typ
 	case plan.IsNull() || state.IsNull():
 		return true, nil
 	case r.client == nil:
-		return true, nil
+		// Can't resolve: don't default to the destructive answer.
+		return false, nil
 	}
 	p, err := r.client.GetProject(ctx, plan.ValueString())
 	if client.IsNotFound(err) {
@@ -467,13 +468,11 @@ func (r *changeFreezeResource) projectToState(ctx context.Context, prior types.S
 }
 
 // applyFreeze copies what the API reports into m, keeping m's spelling of any
-// value the API stores in another form.
-func (r *changeFreezeResource) applyFreeze(ctx context.Context, m *changeFreezeModel, f *client.ChangeFreeze) error {
-	project, err := r.projectToState(ctx, m.Project, f.Project)
-	if err != nil {
-		return err
-	}
-	m.Project = project
+// value the API stores in another form. It leaves project alone: Create and
+// Update keep the planned project (the API resolved exactly that reference,
+// and ModifyPlan checked it names the window's project), and Read resolves it
+// with projectToState.
+func applyFreeze(m *changeFreezeModel, f *client.ChangeFreeze) {
 	m.ID = types.StringValue(f.ID)
 	m.Name = trimmedToModel(m.Name, f.Name)
 	m.Reason = trimmedToModel(m.Reason, f.Reason)
@@ -485,7 +484,6 @@ func (r *changeFreezeResource) applyFreeze(ctx context.Context, m *changeFreezeM
 	m.Status = types.StringValue(f.Status)
 	m.Enforcing = types.BoolValue(f.Enforcing)
 	m.EndedAt = types.StringPointerValue(f.EndedAt)
-	return nil
 }
 
 func encodeETag(etag string) []byte {
@@ -540,12 +538,10 @@ func (r *changeFreezeResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 	// The create response is the whole window. Its ETag comes with the next
-	// read, which every plan makes before an update.
-	if err := r.applyFreeze(ctx, &plan, f); err != nil {
-		// The window exists: keep it in state with the API's project spelling.
-		plan.Project = types.StringPointerValue(f.Project)
-		resp.Diagnostics.AddError(fmt.Sprintf("Reading back featureflip_change_freeze %q failed", f.ID), err.Error())
-	}
+	// read, which every plan makes before an update. Nothing else is called
+	// once the window exists: a failure now would taint a live freeze, and the
+	// next apply would end it to replace it.
+	applyFreeze(&plan, f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -580,12 +576,13 @@ func (r *changeFreezeResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 	if err == nil {
-		err = r.applyFreeze(ctx, &state, f)
+		state.Project, err = r.projectToState(ctx, state.Project, f.Project)
 	}
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Reading featureflip_change_freeze %q failed", state.ID.ValueString()), err.Error())
 		return
 	}
+	applyFreeze(&state, f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	if etag != "" {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
@@ -643,6 +640,8 @@ func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRe
 			"ends_at was unknown when this change was planned and resolved to null. Removing ends_at replaces the "+
 				"window (an open-ended window can only start now), which the plan did not show. Run terraform apply "+
 				"again to see and confirm the replacement.")
+		// Nothing was written: keep the prior state, not the plan.
+		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 		return
 	}
 	in, err := freezePatch(plan, state)
@@ -672,13 +671,11 @@ func (r *changeFreezeResource) Update(ctx context.Context, req resource.UpdateRe
 			}
 		}
 	}
-	if err == nil {
-		err = r.applyFreeze(ctx, &plan, f)
-	}
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Updating featureflip_change_freeze %q failed", id), err.Error()+freezeUpdateHint(err, in, state))
 		return
 	}
+	applyFreeze(&plan, f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 	if etag != "" {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, freezeETagKey, encodeETag(etag))...)
@@ -691,44 +688,49 @@ func isPreconditionFailed(err error) bool {
 }
 
 // retryStale handles a 412 on the PATCH. The ETag covers the whole response,
-// so it also moves when the window starts or an approval is granted, which
-// touch nothing this update writes. It re-reads the window: if every field
-// being written still holds its state value, the PATCH is resent once with the
-// new ETag; otherwise it returns the attributes that changed, and writes nothing.
+// so it also moves when the window starts or ends, or an approval is granted,
+// none of which is an argument. It re-reads the window: if every argument
+// still holds its state value, only those moved, and the PATCH is resent once
+// with the new ETag. Otherwise it returns the arguments that changed and
+// writes nothing: that is the concurrent edit If-Match exists to catch, and
+// any of them would also come back in the response unplanned.
 func (r *changeFreezeResource) retryStale(ctx context.Context, id string, in client.UpdateChangeFreezeRequest, state changeFreezeModel) (*client.ChangeFreeze, string, []string, error) {
 	cur, etag, err := r.client.GetChangeFreeze(ctx, id)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	if changed := writtenFieldsChanged(in, state, cur); len(changed) > 0 {
+	if changed := argumentsChanged(state, cur); len(changed) > 0 {
 		return nil, "", changed, nil
 	}
 	f, newETag, err := r.client.UpdateChangeFreeze(ctx, id, etag, in)
 	return f, newETag, nil, err
 }
 
-// writtenFieldsChanged lists the attributes the PATCH writes whose current
-// API value is no longer the one in state.
-func writtenFieldsChanged(in client.UpdateChangeFreezeRequest, state changeFreezeModel, cur *client.ChangeFreeze) []string {
+// argumentsChanged lists the arguments whose current API value is no longer
+// the one in state, compared the way Read normalises them. A window never
+// changes project, so project is only checked for appearing or vanishing.
+func argumentsChanged(state changeFreezeModel, cur *client.ChangeFreeze) []string {
+	now := state
+	applyFreeze(&now, cur)
 	var changed []string
-	if in.Name != nil && cur.Name != strings.TrimSpace(state.Name.ValueString()) {
-		changed = append(changed, "name")
+	for _, a := range []struct {
+		name       string
+		now, prior attr.Value
+	}{
+		{"name", now.Name, state.Name},
+		{"reason", now.Reason, state.Reason},
+		{"all_environments", now.AllEnvironments, state.AllEnvironments},
+		{"environment_keys", now.EnvironmentKeys, state.EnvironmentKeys},
+		{"starts_at", now.StartsAt, state.StartsAt},
+		{"ends_at", now.EndsAt, state.EndsAt},
+		{"scheduled_change_policy", now.ScheduledChangePolicy, state.ScheduledChangePolicy},
+	} {
+		if !a.now.Equal(a.prior) {
+			changed = append(changed, a.name)
+		}
 	}
-	if in.Reason != nil && cur.Reason != strings.TrimSpace(state.Reason.ValueString()) {
-		changed = append(changed, "reason")
-	}
-	if in.AllEnvironments != nil && (cur.AllEnvironments != state.AllEnvironments.ValueBool() ||
-		!slices.Equal(normalizeKeys(cur.EnvironmentKeys), normalizeKeys(setStrings(state.EnvironmentKeys)))) {
-		changed = append(changed, "environments")
-	}
-	if in.StartsAt != nil && !sameExpiryInstant(cur.StartsAt, state.StartsAt.ValueString()) {
-		changed = append(changed, "starts_at")
-	}
-	if in.EndsAt != nil && !expiryToModel(state.EndsAt, cur.EndsAt).Equal(state.EndsAt) {
-		changed = append(changed, "ends_at")
-	}
-	if in.ScheduledChangePolicy != nil && cur.ScheduledChangePolicy != state.ScheduledChangePolicy.ValueString() {
-		changed = append(changed, "scheduled_change_policy")
+	if (cur.Project == nil) != state.Project.IsNull() {
+		changed = append(changed, "project")
 	}
 	return changed
 }
@@ -808,9 +810,9 @@ func (r *changeFreezeResource) Delete(ctx context.Context, req resource.DeleteRe
 }
 
 // endOrDeleteBlind ends the window, or deletes it if it has not started, when
-// its status can't be read. A 404 or 400 from either means there is nothing
-// left to stop: the window is gone, already ended, or (for end) not started,
-// which the delete then handles.
+// its status can't be read. A 404 from either means it is gone. End's 400 means
+// not started (the delete handles it) or already ended; delete's 400 means
+// ended, or started since the end was refused, so end gets one more try.
 func (r *changeFreezeResource) endOrDeleteBlind(ctx context.Context, id string) error {
 	_, err := r.client.EndChangeFreeze(ctx, id)
 	if err == nil {
@@ -819,7 +821,16 @@ func (r *changeFreezeResource) endOrDeleteBlind(ctx context.Context, id string) 
 	if !client.IsNotFound(err) && !isBadRequest(err) {
 		return err
 	}
-	if err = r.client.DeleteChangeFreeze(ctx, id); err == nil || client.IsNotFound(err) || isBadRequest(err) {
+	err = r.client.DeleteChangeFreeze(ctx, id)
+	if err == nil || client.IsNotFound(err) {
+		return nil
+	}
+	if !isBadRequest(err) {
+		return err
+	}
+	// 400: already ended, or it started between the end and the delete. End
+	// it once more; a 404 or 400 now means there is nothing left to stop.
+	if _, err = r.client.EndChangeFreeze(ctx, id); err == nil || client.IsNotFound(err) || isBadRequest(err) {
 		return nil
 	}
 	return err
