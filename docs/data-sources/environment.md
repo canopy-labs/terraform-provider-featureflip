@@ -31,7 +31,11 @@ data "featureflip_environment" "production" {
 
 - `color` (String)
 - `id` (String) The ID of this resource.
+- `min_approver_role` (String) Lowest role that may approve a change request.
+- `min_bypass_role` (String) Lowest role that may write directly without a change request, or `nobody`.
 - `name` (String)
+- `require_approval` (Boolean) Whether flag changes here go through a change request that needs approval.
 - `require_change_reason` (Boolean) Whether writes that reach this environment need a change reason (the provider's `change_reason`).
 - `require_confirmation` (Boolean) Whether dashboard users must type the environment key before a change lands.
+- `required_approvals` (Number) Approvals a change request needs before it can be applied.
 - `sort_order` (Number)

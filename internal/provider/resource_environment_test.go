@@ -155,3 +155,79 @@ func TestAccEnvironment_criticalSettings(t *testing.T) {
 		},
 	})
 }
+
+func testAccApprovalEnvConfig(proj, attrs string) string {
+	return fmt.Sprintf(`
+resource "featureflip_project" "test" {
+  key  = %[1]q
+  name = "Approval Env Acc"
+}
+
+resource "featureflip_environment" "test" {
+  project = featureflip_project.test.key
+  key     = "acctest"
+  name    = "Acc Approval"
+  %[2]s
+}`, proj, attrs)
+}
+
+// Approval settings round-trip through the API, and loosening them needs the
+// provider's change reason (an apply without one fails with the API's error).
+// It runs as the org's Owner (the seeded personal token): loosening approval
+// is Owner-only, and the suite's Admin service token would be refused on role
+// before the reason is ever checked. The reason comes from
+// FEATUREFLIP_CHANGE_REASON, as in the critical settings test, and one step
+// unsets it.
+func TestAccEnvironment_approvalSettings(t *testing.T) {
+	testAccUseMemberToken(t)
+	proj := acctest.RandomWithPrefix("tf-acc-proj")
+	reason := os.Getenv("FEATUREFLIP_CHANGE_REASON")
+	if reason == "" {
+		reason = "terraform acceptance tests"
+	}
+	t.Setenv("FEATUREFLIP_CHANGE_REASON", reason)
+
+	const armed = "require_approval    = true\n  required_approvals  = 2\n  min_approver_role   = \"Admin\"\n  min_bypass_role     = \"Owner\""
+	const nobody = "require_approval    = true\n  required_approvals  = 2\n  min_approver_role   = \"Admin\"\n  min_bypass_role     = \"nobody\""
+	const off = "require_approval = false"
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccApprovalEnvConfig(proj, armed),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("featureflip_environment.test", "require_approval", "true"),
+					resource.TestCheckResourceAttr("featureflip_environment.test", "required_approvals", "2"),
+					resource.TestCheckResourceAttr("featureflip_environment.test", "min_approver_role", "Admin"),
+					resource.TestCheckResourceAttr("featureflip_environment.test", "min_bypass_role", "Owner"),
+				),
+			},
+			{
+				Config: testAccApprovalEnvConfig(proj, nobody),
+				Check:  resource.TestCheckResourceAttr("featureflip_environment.test", "min_bypass_role", "nobody"),
+			},
+			{
+				// Omitting the settings leaves them alone.
+				Config:   testAccApprovalEnvConfig(proj, ""),
+				PlanOnly: true,
+			},
+			{
+				PreConfig:   func() { os.Unsetenv("FEATUREFLIP_CHANGE_REASON") },
+				Config:      testAccApprovalEnvConfig(proj, off),
+				ExpectError: regexp.MustCompile(`(?s)Updating featureflip_environment.*reason`),
+			},
+			{
+				PreConfig: func() { os.Setenv("FEATUREFLIP_CHANGE_REASON", reason) },
+				Config:    testAccApprovalEnvConfig(proj, off),
+				Check:     resource.TestCheckResourceAttr("featureflip_environment.test", "require_approval", "false"),
+			},
+			{
+				ResourceName:      "featureflip_environment.test",
+				ImportState:       true,
+				ImportStateId:     proj + "/acctest",
+				ImportStateVerify: true,
+			},
+		},
+	})
+}

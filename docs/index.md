@@ -79,6 +79,28 @@ writes to environments that don't require one.
 Turning either one off needs a token with the Admin or Owner role, and a change reason.
 `require_confirmation` only affects the dashboard.
 
+## Approval workflows and protected environments
+
+An environment with `require_approval` set (Business plan and above) sends flag changes through a
+change request that needs approval. Terraform can't open or approve a change request. A flag write
+to a protected environment (`featureflip_flag_environment`, targeting rules, toggles, flag triggers,
+archive and delete) is refused with `409 approval_required` unless the token's role is at or above
+the environment's `min_bypass_role`. On `/api/v1` the bypass is implicit: there is no header to
+send. The error carries `approval: {environment_keys, can_propose}`.
+
+So a pipeline that manages a protected environment needs a token whose role may bypass. With
+`min_bypass_role = "nobody"` no role may, and every flag write fails until someone changes the
+setting. Deleting the environment is refused the same way, so `terraform destroy` fails until
+approval is off or the bypass role is widened. Enable triggers can't be created in an
+approval-gated environment by any role.
+
+`featureflip_environment` manages the settings through `require_approval`, `required_approvals`
+(1 to 5), `min_approver_role` and `min_bypass_role`. Set `min_bypass_role = "nobody"` to let no
+role skip approval. Leave a setting out and Terraform won't touch what is set in the dashboard.
+Arming approval or tightening it needs the Admin or Owner role. Turning it off, requiring fewer
+approvals, lowering the approver role or widening who can bypass needs the Owner role and the
+provider's `change_reason`.
+
 ## Changes made in Featureflip after the plan
 
 The provider won't silently overwrite a change made in Featureflip (in the dashboard, through the
