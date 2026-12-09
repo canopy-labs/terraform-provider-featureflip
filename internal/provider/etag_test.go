@@ -100,12 +100,15 @@ func apiEnvironment() map[string]any {
 	return map[string]any{
 		"id": "env-id", "key": "production", "name": "Production", "color": nil, "sortOrder": 0,
 		"requireChangeReason": false, "requireConfirmation": false,
+		"requireApproval": false, "requiredApprovals": 1, "minApproverRole": "Admin", "minBypassRole": "Admin",
 	}
 }
 
 func environmentState() environmentModel {
 	m := baseEnvironment()
 	m.ID = types.StringValue("production")
+	m.RequireApproval, m.RequiredApprovals = types.BoolValue(false), types.Int64Value(1)
+	m.MinApproverRole, m.MinBypassRole = types.StringValue("Admin"), types.StringValue("Admin")
 	return m
 }
 

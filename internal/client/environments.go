@@ -13,10 +13,17 @@ type Environment struct {
 	SortOrder           int64   `json:"sortOrder"`
 	RequireChangeReason bool    `json:"requireChangeReason"`
 	RequireConfirmation bool    `json:"requireConfirmation"`
+	RequireApproval     bool    `json:"requireApproval"`
+	RequiredApprovals   int64   `json:"requiredApprovals"`
+	MinApproverRole     string  `json:"minApproverRole"`
+	// MinBypassRole is nil when no role may skip approval.
+	MinBypassRole *string `json:"minBypassRole"`
 }
 
-// The two critical-environment settings are pointers: nil is sent as null,
-// which means false on create and leave-unchanged on update.
+// The critical-environment and approval settings are pointers: nil is sent as
+// null, which means the default on create and leave-unchanged on update.
+// ClearMinBypassRole is how "nobody may bypass" is written; the API refuses it
+// together with MinBypassRole.
 
 type CreateEnvironmentRequest struct {
 	Key                 string  `json:"key"`
@@ -25,6 +32,11 @@ type CreateEnvironmentRequest struct {
 	SortOrder           int64   `json:"sortOrder"`
 	RequireChangeReason *bool   `json:"requireChangeReason"`
 	RequireConfirmation *bool   `json:"requireConfirmation"`
+	RequireApproval     *bool   `json:"requireApproval"`
+	RequiredApprovals   *int64  `json:"requiredApprovals"`
+	MinApproverRole     *string `json:"minApproverRole"`
+	MinBypassRole       *string `json:"minBypassRole"`
+	ClearMinBypassRole  bool    `json:"clearMinBypassRole,omitempty"`
 }
 
 type UpdateEnvironmentRequest struct {
@@ -33,6 +45,11 @@ type UpdateEnvironmentRequest struct {
 	SortOrder           int64   `json:"sortOrder"`
 	RequireChangeReason *bool   `json:"requireChangeReason"`
 	RequireConfirmation *bool   `json:"requireConfirmation"`
+	RequireApproval     *bool   `json:"requireApproval"`
+	RequiredApprovals   *int64  `json:"requiredApprovals"`
+	MinApproverRole     *string `json:"minApproverRole"`
+	MinBypassRole       *string `json:"minBypassRole"`
+	ClearMinBypassRole  bool    `json:"clearMinBypassRole,omitempty"`
 }
 
 func (c *Client) CreateEnvironment(ctx context.Context, project string, req CreateEnvironmentRequest) (*Environment, error) {

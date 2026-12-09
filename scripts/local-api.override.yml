@@ -37,3 +37,6 @@ services:
       # Change freezes have launched too; the featureflip_change_freeze
       # acceptance test needs the fallback gate on.
       - Features__ChangeFreezes=true
+      # Approval workflows have launched; the featureflip_environment approval
+      # acceptance test needs the fallback gate on.
+      - Features__ApprovalWorkflows=true

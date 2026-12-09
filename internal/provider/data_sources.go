@@ -136,6 +136,10 @@ type environmentDSModel struct {
 	SortOrder           types.Int64  `tfsdk:"sort_order"`
 	RequireChangeReason types.Bool   `tfsdk:"require_change_reason"`
 	RequireConfirmation types.Bool   `tfsdk:"require_confirmation"`
+	RequireApproval     types.Bool   `tfsdk:"require_approval"`
+	RequiredApprovals   types.Int64  `tfsdk:"required_approvals"`
+	MinApproverRole     types.String `tfsdk:"min_approver_role"`
+	MinBypassRole       types.String `tfsdk:"min_bypass_role"`
 }
 
 func (d *environmentDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -159,6 +163,22 @@ func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"require_confirmation": schema.BoolAttribute{
 				Computed:    true,
 				Description: "Whether dashboard users must type the environment key before a change lands.",
+			},
+			"require_approval": schema.BoolAttribute{
+				Computed:    true,
+				Description: "Whether flag changes here go through a change request that needs approval.",
+			},
+			"required_approvals": schema.Int64Attribute{
+				Computed:    true,
+				Description: "Approvals a change request needs before it can be applied.",
+			},
+			"min_approver_role": schema.StringAttribute{
+				Computed:    true,
+				Description: "Lowest role that may approve a change request.",
+			},
+			"min_bypass_role": schema.StringAttribute{
+				Computed:    true,
+				Description: "Lowest role that may write directly without a change request, or `nobody`.",
 			},
 		},
 	}
@@ -184,6 +204,10 @@ func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadReq
 		SortOrder:           types.Int64Value(e.SortOrder),
 		RequireChangeReason: types.BoolValue(e.RequireChangeReason),
 		RequireConfirmation: types.BoolValue(e.RequireConfirmation),
+		RequireApproval:     types.BoolValue(e.RequireApproval),
+		RequiredApprovals:   types.Int64Value(e.RequiredApprovals),
+		MinApproverRole:     types.StringValue(e.MinApproverRole),
+		MinBypassRole:       types.StringValue(bypassRoleFromRead(e.MinBypassRole)),
 	})...)
 }
 

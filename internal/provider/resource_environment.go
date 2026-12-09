@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -38,7 +39,19 @@ type environmentModel struct {
 	SortOrder           types.Int64  `tfsdk:"sort_order"`
 	RequireChangeReason types.Bool   `tfsdk:"require_change_reason"`
 	RequireConfirmation types.Bool   `tfsdk:"require_confirmation"`
+	RequireApproval     types.Bool   `tfsdk:"require_approval"`
+	RequiredApprovals   types.Int64  `tfsdk:"required_approvals"`
+	MinApproverRole     types.String `tfsdk:"min_approver_role"`
+	MinBypassRole       types.String `tfsdk:"min_bypass_role"`
 }
+
+// noBypassRole is min_bypass_role's spelling of "no role may skip approval".
+// The API says it with a null role (read) and clearMinBypassRole (write), and
+// Terraform cannot tell an explicit null from an omitted attribute, so the
+// resource needs a value of its own.
+const noBypassRole = "nobody"
+
+var approvalRoles = []string{"Owner", "Admin", "Member", "Viewer"}
 
 func (r *environmentResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_environment"
@@ -88,8 +101,67 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"to leave the value set in the dashboard unchanged.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"require_approval": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "Changes to flags in this environment go through a change request that needs approval. Business plan " +
+					"and above. Arming or tightening needs the Admin or Owner role. Turning it off needs the Owner role and the " +
+					"provider's `change_reason`. A flag write to a protected environment is refused with `approval_required` " +
+					"unless the token's role is at or above `min_bypass_role`. Omit to leave the value set in the dashboard unchanged.",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
+			"required_approvals": schema.Int64Attribute{
+				Optional: true,
+				Computed: true,
+				Description: "Approvals a change request needs before it can be applied, 1 to 5. Lowering it needs the Owner role " +
+					"and the provider's `change_reason`. Omit to leave the value unchanged.",
+				Validators:    []validator.Int64{int64validator.Between(1, 5)},
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+			"min_approver_role": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Lowest role that may approve a change request: `Owner`, `Admin`, `Member` or `Viewer`. Omit to leave the value unchanged.",
+				Validators:    []validator.String{stringvalidator.OneOf(approvalRoles...)},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"min_bypass_role": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "Lowest role that may still write to this environment directly, without a change request: `Owner`, " +
+					"`Admin`, `Member` or `Viewer`. `nobody` lets no role skip approval. A pipeline that manages a protected " +
+					"environment needs a token whose role is at or above this. Omit to leave the value unchanged.",
+				Validators:    []validator.String{stringvalidator.OneOf(append(append([]string{}, approvalRoles...), noBypassRole)...)},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 		},
 	}
+}
+
+// configuredInt64 is configuredBool for an Optional+Computed number.
+func configuredInt64(v types.Int64) *int64 {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	return v.ValueInt64Pointer()
+}
+
+// configuredString is configuredBool for an Optional+Computed string.
+func configuredString(v types.String) *string {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	return v.ValueStringPointer()
+}
+
+// bypassRoleForWrite splits min_bypass_role into the two request fields:
+// "nobody" is clearMinBypassRole, any other configured role is minBypassRole.
+func bypassRoleForWrite(v types.String) (role *string, clear bool) {
+	role = configuredString(v)
+	if role != nil && *role == noBypassRole {
+		return nil, true
+	}
+	return role, false
 }
 
 // configuredBool is the value to send for an Optional+Computed setting: the
@@ -111,7 +183,18 @@ func environmentToModel(project string, e *client.Environment) environmentModel 
 		SortOrder:           types.Int64Value(e.SortOrder),
 		RequireChangeReason: types.BoolValue(e.RequireChangeReason),
 		RequireConfirmation: types.BoolValue(e.RequireConfirmation),
+		RequireApproval:     types.BoolValue(e.RequireApproval),
+		RequiredApprovals:   types.Int64Value(e.RequiredApprovals),
+		MinApproverRole:     types.StringValue(e.MinApproverRole),
+		MinBypassRole:       types.StringValue(bypassRoleFromRead(e.MinBypassRole)),
 	}
+}
+
+func bypassRoleFromRead(role *string) string {
+	if role == nil {
+		return noBypassRole
+	}
+	return *role
 }
 
 func (r *environmentResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -120,6 +203,7 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	bypass, clearBypass := bypassRoleForWrite(plan.MinBypassRole)
 	e, err := r.client.CreateEnvironment(ctx, plan.Project.ValueString(), client.CreateEnvironmentRequest{
 		Key:                 plan.Key.ValueString(),
 		Name:                plan.Name.ValueString(),
@@ -127,6 +211,11 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 		SortOrder:           plan.SortOrder.ValueInt64(),
 		RequireChangeReason: configuredBool(plan.RequireChangeReason),
 		RequireConfirmation: configuredBool(plan.RequireConfirmation),
+		RequireApproval:     configuredBool(plan.RequireApproval),
+		RequiredApprovals:   configuredInt64(plan.RequiredApprovals),
+		MinApproverRole:     configuredString(plan.MinApproverRole),
+		MinBypassRole:       bypass,
+		ClearMinBypassRole:  clearBypass,
 	})
 	if err != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Creating featureflip_environment %q failed", plan.Key.ValueString()), err.Error())
@@ -164,6 +253,7 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	project, key := plan.Project.ValueString(), plan.Key.ValueString()
 	// The critical settings come from config, not the plan: an omitted one is
 	// carried in the plan from state, and resending it would count as setting it.
+	bypass, clearBypass := bypassRoleForWrite(cfg.MinBypassRole)
 	put := func(ifMatch string) error {
 		return r.client.UpdateEnvironment(ctx, project, key, client.UpdateEnvironmentRequest{
 			Name:                plan.Name.ValueString(),
@@ -171,6 +261,11 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 			SortOrder:           plan.SortOrder.ValueInt64(),
 			RequireChangeReason: configuredBool(cfg.RequireChangeReason),
 			RequireConfirmation: configuredBool(cfg.RequireConfirmation),
+			RequireApproval:     configuredBool(cfg.RequireApproval),
+			RequiredApprovals:   configuredInt64(cfg.RequiredApprovals),
+			MinApproverRole:     configuredString(cfg.MinApproverRole),
+			MinBypassRole:       bypass,
+			ClearMinBypassRole:  clearBypass,
 		}, client.IfMatch(ifMatch))
 	}
 	reread := func() (any, string, error) { return r.read(ctx, project, key) }
